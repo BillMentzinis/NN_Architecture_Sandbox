@@ -2,6 +2,7 @@
 #   pip install torch --index-url https://download.pytorch.org/whl/cu128   (NVIDIA GPU)
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu     (CPU only)
 torch>=2.4
+numpy>=2.0  # torch warns at import without it; also common in pasted model code
 fastapi>=0.115
 uvicorn[standard]>=0.30
 pydantic>=2.7
