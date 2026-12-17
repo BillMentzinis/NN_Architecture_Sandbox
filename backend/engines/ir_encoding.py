@@ -7,10 +7,14 @@ encoding is documented in ``schemas/ir.py``.
 
 from __future__ import annotations
 
+import enum
+import functools
 import inspect
+import itertools
 import math
 import re
 import sys
+from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
@@ -20,6 +24,8 @@ from torch.overrides import resolve_name
 
 USER_MODULE_NAME = "nn_sandbox_user_code"
 INIT_ATTR = "_sandbox_init"
+# [start, end] counters of the outermost __init__ call, to detect modules attached later.
+SPAN_ATTR = "_sandbox_span"
 
 # Sentinel returned by a resolver when it does not handle a value.
 NOT_HANDLED = object()
@@ -83,11 +89,26 @@ def encode_value(
         return {"$repr": f"tensor{[int(d) for d in v.shape]}"}
     if isinstance(v, nn.Module):
         name = (module_names or {}).get(id(v))
-        return {"$module": name} if name else {"$repr": f"{type(v).__name__}(...)"}
+        if name:
+            return {"$module": name}
+        init = explicit_init(v)
+        if init is not None:  # built here but not registered (TransformerEncoder deep-copies it)
+            return {
+                "$new": {
+                    "class_path": py_path(type(v)),
+                    "init": {
+                        "args": [rec(a, f"init.{i}") for i, a in enumerate(init[0])],
+                        "kwargs": {k: rec(a, f"init.{k}") for k, a in init[1].items()},
+                    },
+                }
+            }
+        return {"$repr": f"{type(v).__name__}(...)"}
     if isinstance(v, tuple):
         return {"$tuple": [rec(item, i) for i, item in enumerate(v)]}
     if isinstance(v, list):
         return [rec(item, i) for i, item in enumerate(v)]
+    if isinstance(v, OrderedDict):  # nn.Sequential(OrderedDict(...)) needs the exact type
+        return {"$ordered": [[rec(k, "key"), rec(item, k)] for k, item in v.items()]}
     if isinstance(v, dict) and all(isinstance(k, str) for k in v):
         return {k: rec(item, k) for k, item in v.items()}
     if isinstance(v, slice):
@@ -98,10 +119,34 @@ def encode_value(
         return {"$py": str(v)}
     if isinstance(v, torch.device):
         return {"$device": str(v)}
-    if isinstance(v, type) or callable(v):
+    if isinstance(v, enum.Enum):
+        return {"$py": f"{py_path(type(v))}.{v.name}"}
+    if isinstance(v, functools.partial):  # e.g. norm_layer=partial(nn.LayerNorm, eps=1e-6)
+        return {
+            "$partial": {
+                "func": rec(v.func, "func"),
+                "args": [rec(a, i) for i, a in enumerate(v.args)],
+                "kwargs": {k: rec(a, k) for k, a in v.keywords.items()},
+            }
+        }
+    if isinstance(v, type) or inspect.isroutine(v):
         return {"$py": py_path(v)}
+    state = getattr(v, "__dict__", None)
+    if isinstance(state, dict) and all(isinstance(k, str) for k in state):
+        # Plain config objects (torchvision InvertedResidualConfig): rebuilt from their state.
+        encoded = {k: rec(item, k) for k, item in state.items()}
+        if not _contains_repr(encoded):
+            return {"$object": {"class": py_path(type(v)), "state": encoded}}
     text = _ADDRESS_RE.sub("", repr(v))  # default reprs embed memory addresses
     return {"$repr": text if len(text) <= 80 else text[:77] + "..."}
+
+
+def _contains_repr(value: Any) -> bool:
+    if isinstance(value, dict):
+        return "$repr" in value or any(_contains_repr(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_repr(v) for v in value)
+    return False
 
 
 def encode_call(
@@ -202,9 +247,14 @@ def capture_init() -> Iterator[None]:
     ``copy.deepcopy`` clones (e.g. ``TransformerEncoder`` layers) inherit them.
     """
     previous = sys.getprofile()
+    counter = itertools.count()
+    active: list[tuple[Any, nn.Module]] = []  # (frame, module) of outermost __init__ calls
 
     def profiler(frame, event, arg):
-        if event == "call" and frame.f_code.co_name == "__init__":
+        if event == "return" and active and active[-1][0] is frame:
+            _, finished = active.pop()
+            finished.__dict__[SPAN_ATTR][1] = next(counter)
+        elif event == "call" and frame.f_code.co_name == "__init__":
             code = frame.f_code
             if code.co_argcount:
                 local_vars = frame.f_locals
@@ -219,6 +269,8 @@ def capture_init() -> Iterator[None]:
                         names.append(code.co_varnames[n])
                     values = {k: local_vars[k] for k in names if k in local_vars}
                     object.__setattr__(self_obj, INIT_ATTR, values)
+                    object.__setattr__(self_obj, SPAN_ATTR, [next(counter), None])
+                    active.append((frame, self_obj))
         if previous is not None:
             previous(frame, event, arg)
 
@@ -227,6 +279,20 @@ def capture_init() -> Iterator[None]:
         yield
     finally:
         sys.setprofile(previous)
+
+
+def attached_after_parent(module: nn.Module, parent: nn.Module) -> bool:
+    """True if ``module`` was created after ``parent``'s constructor finished, i.e. it was
+    assigned later (``self.net = resnet18(); self.net.fc = nn.Linear(512, 10)``)."""
+    span, parent_span = module.__dict__.get(SPAN_ATTR), parent.__dict__.get(SPAN_ATTR)
+    if not span or not parent_span or parent_span[1] is None:
+        return False
+    return span[0] > parent_span[1]
+
+
+def creation_order(module: nn.Module) -> int:
+    span = module.__dict__.get(SPAN_ATTR)
+    return span[0] if span else -1
 
 
 def explicit_init(module: nn.Module) -> tuple[list[Any], dict[str, Any]] | None:

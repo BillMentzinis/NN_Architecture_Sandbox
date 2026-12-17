@@ -133,7 +133,7 @@ class Head(nn.Module):
 
 def test_init_args_are_evaluated_in_the_snippet_namespace():
     g = code_to_graph(NEEDS_ARGS, "Head", [2, 8], init_args="7, act=nn.GELU")
-    assert g.model_init == {"args": [7], "kwargs": {"act": {"$py": "torch.nn.GELU"}}}
+    assert g.modules[""]["init"] == {"args": [7], "kwargs": {"act": {"$py": "torch.nn.GELU"}}}
     assert [e.tensor_shape for e in incoming(g, "output")] == [[2, 7]]
     assert [n.label for n in flatten(g.nodes) if n.source_ref == "body.1"] == ["GELU"]
 
@@ -230,16 +230,50 @@ class Accumulate(nn.Module):
 # --------------------------------------------------------------------------- #
 
 
-def test_reprs_of_plain_objects_have_no_memory_address():
+def test_plain_config_objects_are_encoded_losslessly():
     code = HEADER + """
 class Config:
-    width = 8
+    def __init__(self, width, act):
+        self.width = width
+        self.act = act
 
 
 class Block(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.fc = nn.Linear(cfg.width, cfg.width)
+        self.act = cfg.act()
+
+    def forward(self, x):
+        return self.act(self.fc(x))
+
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.block = Block(Config(8, nn.GELU))
+
+    def forward(self, x):
+        return self.block(x)
+"""
+    g = code_to_graph(code, "Net", [2, 8], depth=1)
+    block = [n for n in g.nodes if n.source_ref == "block"][0]
+    assert block.params["init"]["args"] == [
+        {"$object": {"class": "__user__.Config", "state": {"width": 8, "act": {"$py": "torch.nn.GELU"}}}}
+    ]
+
+
+def test_unreproducible_values_are_deterministic_reprs():
+    code = HEADER + """
+class Config:
+    def __init__(self):
+        self.table = torch.zeros(3)  # tensors in config objects are not reproducible
+
+
+class Block(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.fc = nn.Linear(8, 8)
 
     def forward(self, x):
         return self.fc(x)

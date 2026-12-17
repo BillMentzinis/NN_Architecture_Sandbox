@@ -51,6 +51,8 @@ from engines.ir_encoding import (
     capture_init,
     encode_call,
     encode_value,
+    attached_after_parent,
+    creation_order,
     explicit_init,
     normalize_op,
     op_label,
@@ -132,6 +134,55 @@ def _shape(t: torch.Tensor) -> list[int]:
 
 def _tensor_shapes(obj: Any) -> list[list[int]]:
     return [_shape(t) for t in _iter_tensors(obj)]
+
+
+def _output_structure(result: Any) -> Any:
+    """Structure of a non-tensor result with ``{"$output": k}`` leaves (k indexes the
+    flattened ``output_shapes``, same traversal as ``_iter_tensors``); None for a tensor."""
+    if isinstance(result, torch.Tensor):
+        return None
+    counter = iter(range(1 << 30))
+
+    def enc(o: Any, depth: int = 0) -> Any:
+        if isinstance(o, torch.Tensor):
+            return {"$output": next(counter)}
+        if depth > 8:
+            return None
+        if isinstance(o, tuple):
+            return {"$tuple": [enc(i, depth + 1) for i in o]}
+        if isinstance(o, list):
+            return [enc(i, depth + 1) for i in o]
+        if isinstance(o, dict):
+            return {str(k): enc(v, depth + 1) for k, v in o.items()}
+        return encode_value(o)
+
+    return enc(result)
+
+
+def _meta_structure(tm: Any) -> Any:
+    """``_output_structure`` for ShapeProp's ``tensor_meta`` (tensors -> TensorMetadata)."""
+    if isinstance(tm, TensorMetadata):
+        return None
+    counter = iter(range(1 << 30))
+
+    def enc(o: Any) -> Any:
+        if isinstance(o, TensorMetadata):
+            return {"$output": next(counter)}
+        if isinstance(o, tuple):
+            return {"$tuple": [enc(i) for i in o]}
+        if isinstance(o, list):
+            return [enc(i) for i in o]
+        if isinstance(o, dict):
+            return {str(k): enc(v) for k, v in o.items()}
+        return encode_value(o)
+
+    return enc(tm)
+
+
+def _with_outputs(params: dict[str, Any], structure: Any) -> dict[str, Any]:
+    if structure is not None:
+        params["outputs"] = structure
+    return params
 
 
 def _meta_shapes(tm: Any) -> list[list[int]]:
@@ -557,7 +608,9 @@ class _HookTracer:
             label, node_type, collapsed = self.hier.leaf_kind(qualname)
             node = _RawNode(
                 id=self._new_id(qualname), label=label, type=node_type,
-                params={**self.hier.params(qualname), "call": call},
+                params=_with_outputs(
+                    {**self.hier.params(qualname), "call": call}, _output_structure(output)
+                ),
                 input_shapes=[i.shape for i in inputs if i.shape is not None],
                 output_shapes=_tensor_shapes(output), scope=tuple(self._scope),
                 source_ref=qualname, collapsed=collapsed, inputs=inputs,
@@ -601,7 +654,7 @@ class _HookTracer:
             op, args, kwargs = _prepare_op(func, args, kwargs, _is_tensor)
         call, inputs = self._encode(args, kwargs)
         label = op_label(op, args)
-        params = {"op": op, "call": call}
+        params = _with_outputs({"op": op, "call": call}, _output_structure(result))
         line_ref = _line_ref(_user_line_from_stack())
         if not inputs:
             pending = _PendingFactory(label, params, tuple(self._scope), line_ref, result)
@@ -810,7 +863,7 @@ def _trace_fx(
             target = str(n.target)
             label, node_type, collapsed = hier.leaf_kind(target)
             call, inputs = encode(n.args, dict(n.kwargs))
-            params = {**hier.params(target), "call": call}
+            params = _with_outputs({**hier.params(target), "call": call}, _meta_structure(tm))
             source_ref: str | None = target
         elif n.op in ("call_function", "call_method"):
             if n.op == "call_function":
@@ -821,7 +874,7 @@ def _trace_fx(
                 )
             call, inputs = encode(args, kwargs)
             label, node_type = op_label(op, args), "op"
-            params = {"op": op, "call": call}
+            params = _with_outputs({"op": op, "call": call}, _meta_structure(tm))
             source_ref = line_ref
         else:  # get_attr: a parameter / buffer read directly in forward
             label, node_type, inputs = str(n.target), "op", []
@@ -852,7 +905,8 @@ def _build_ir(
     module_shapes: dict[str, tuple[list[list[int]], list[list[int]]]],
     model_name: str,
     specs: list[InputSpec],
-    model_init: dict[str, Any] | None,
+    modules: dict[str, dict[str, Any]],
+    source: str | None,
     trace_info: dict[str, Any],
 ) -> GraphIR:
     top: list[IRNode] = []
@@ -907,7 +961,8 @@ def _build_ir(
     return GraphIR(
         model_name=model_name,
         inputs=[GraphInput(name=s.name, shape=list(s.shape), dtype=s.dtype) for s in specs],
-        model_init=model_init,
+        source=source,
+        modules=modules,
         nodes=top,
         edges=edges,
         trace_info=trace_info,
@@ -1028,12 +1083,40 @@ def code_to_graph(
                 "used forward-hook tracing instead."
             )
 
-    root_init = explicit_init(model)
-    model_init = (
-        None if root_init is None
-        else encode_call(root_init[0], root_init[1], module_names=hier.names)
-    )
     trace_info = {"method": method, "device": device, "depth": depth, "warnings": warnings}
     return _build_ir(
-        raws, hier, hook.module_shapes, class_name, specs, model_init, trace_info
+        raws, hier, hook.module_shapes, class_name, specs, _modules_table(model, hier), code,
+        trace_info,
     )
+
+
+def _modules_table(model: nn.Module, hier: _Hierarchy) -> dict[str, dict[str, Any]]:
+    """Constructor call of every module (codegen rebuilds the tree from these), plus the
+    root's own parameters / buffers, which only exist on the class being regenerated."""
+    table: dict[str, dict[str, Any]] = {}
+    for qualname, module in model.named_modules():
+        init = explicit_init(module)
+        entry: dict[str, Any] = {
+            "class_path": py_path(type(module)),
+            "init": None if init is None else encode_call(init[0], init[1], module_names=hier.names),
+        }
+        if qualname:
+            parent = hier.modules[qualname.rpartition(".")[0]]
+            if attached_after_parent(module, parent):
+                entry["attached"] = True  # assigned after the parent was built
+                entry["seq"] = creation_order(module)
+        table[qualname] = entry
+    tensors: dict[str, dict[str, Any]] = {}
+    for name, p in model.named_parameters(recurse=False):
+        tensors[name] = {
+            "shape": list(p.shape), "dtype": str(p.dtype).removeprefix("torch."),
+            "kind": "parameter", "requires_grad": p.requires_grad,
+        }
+    for name, b in model.named_buffers(recurse=False):
+        tensors[name] = {
+            "shape": list(b.shape), "dtype": str(b.dtype).removeprefix("torch."),
+            "kind": "buffer", "persistent": name not in model._non_persistent_buffers_set,
+        }
+    if tensors:
+        table[""]["tensors"] = tensors
+    return table

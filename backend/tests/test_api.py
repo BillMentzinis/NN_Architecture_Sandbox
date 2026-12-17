@@ -72,7 +72,7 @@ class M(nn.Module):
         {"name": "ids", "shape": [2, 5], "dtype": "int64"},
         {"name": "mask", "shape": [2, 5], "dtype": "bool"},
     ]
-    assert body["model_init"] == {"args": [100], "kwargs": {"dim": 16}}
+    assert body["modules"][""]["init"] == {"args": [100], "kwargs": {"dim": 16}}
     assert [e["tensor_shape"] for e in body["edges"] if e["target"] == "output"] == [[2, 5, 16]]
 
 

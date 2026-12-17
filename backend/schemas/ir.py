@@ -41,7 +41,19 @@ Structure
   ``"builtins.getattr"`` (tensor properties such as ``x.T``).
   Parameters / buffers read in ``forward`` are ``{op: "get_attr", target}``.
 * ``output`` io node: ``{call: {args: [<returned value>], kwargs: {}}}``.
-* ``GraphIR.model_init`` is the root constructor call in the same ``{args, kwargs}`` form.
+* ``modules[""]["init"]`` is the root constructor call in the same ``{args, kwargs}`` form.
+* Nodes whose result is not a single tensor (``nn.LSTM`` -> ``(out, (h, c))``, ``chunk``,
+  dict outputs) have ``params["outputs"]``: the result structure with ``{"$output": k}``
+  leaves, ``k`` indexing ``output_shapes`` / ``IREdge.source_output``.
+
+``GraphIR.modules``
+-------------------
+Every module of the traced model by qualified name (``""`` is the root):
+``{class_path, init, attached?, seq?}``; ``attached`` marks a module assigned after its
+parent was constructed (``self.net = resnet18(); self.net.fc = nn.Linear(512, 10)``), with
+``seq`` giving creation order. The root entry also has ``tensors``: its own parameters and
+buffers ``{name: {shape, dtype, kind, requires_grad | persistent}}``. ``GraphIR.source`` is
+the traced snippet (needed to regenerate code that uses classes defined in it).
 
 Mutation
 --------
@@ -57,9 +69,12 @@ JSON scalars, lists and string-keyed dicts are themselves. Everything else:
 ``{"$input": path}`` tensor slot (filled by the edge whose ``target_arg`` is
 ``path``), ``{"$tuple": [...]}``, ``{"$slice": [start, stop, step]}``,
 ``{"$ellipsis": true}``, ``{"$py": "torch.float32"}`` (dotted path to a dtype,
-class or function), ``{"$device": "cpu"}``, ``{"$module": "stem.0"}`` (reference
-to a sub-module by qualified name), ``{"$float": "inf"}``, and
-``{"$repr": "..."}`` for values that cannot be reproduced (lossy).
+class, function or enum member), ``{"$device": "cpu"}``, ``{"$module": "stem.0"}``
+(reference to a sub-module by qualified name), ``{"$new": {class_path, init}}`` (a module
+built but not registered, e.g. the layer ``nn.TransformerEncoder`` copies),
+``{"$partial": {func, args, kwargs}}``, ``{"$object": {class, state}}`` (a plain object
+rebuilt from its ``__dict__``), ``{"$ordered": [[key, value], ...]}`` (``OrderedDict``),
+``{"$float": "inf"}``, and ``{"$repr": "..."}`` for values that cannot be reproduced.
 """
 
 from __future__ import annotations
@@ -103,7 +118,8 @@ class GraphInput(BaseModel):
 class GraphIR(BaseModel):
     model_name: str
     inputs: list[GraphInput]
-    model_init: dict[str, Any] | None = None
+    source: str | None = None
+    modules: dict[str, dict[str, Any]] = Field(default_factory=dict)
     nodes: list[IRNode] = Field(default_factory=list)
     edges: list[IREdge] = Field(default_factory=list)
     # Optional diagnostics (tracer used, warnings). Not part of the graph itself.
