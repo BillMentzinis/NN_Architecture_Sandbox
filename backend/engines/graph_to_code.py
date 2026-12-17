@@ -178,12 +178,15 @@ class _Codegen:
                 expr = f"getattr({expr}, {seg!r})"
         return expr
 
-    def call(self, callee: str, parts: list[str], indent: int, brackets: str = "()") -> str:
+    def call(
+        self, callee: str, parts: list[str], indent: int, brackets: str = "()", lead: int = 0
+    ) -> str:
         """``callee(a, b)`` on one line if it fits, else one part per line (hanging indent).
-        ``indent`` is the column where the enclosing statement starts."""
+        ``indent`` is the column where the enclosing statement starts; ``lead`` is the width
+        of text before the call on its first line (``self.stem = ``)."""
         open_, close = brackets
         single = f"{callee}{open_}{', '.join(parts)}{close}"
-        if "\n" not in single and indent + len(single) <= MAX_LINE:
+        if "\n" not in single and indent + lead + len(single) <= MAX_LINE:
             return single
         pad = " " * (indent + 4)
         return f"{callee}{open_}\n" + "".join(f"{pad}{p},\n" for p in parts) + " " * indent + close
@@ -274,12 +277,13 @@ class _Codegen:
         return item(v)
 
     # ------------------------------------------------------------- __init__
-    def ctor(self, class_path: str, init: dict[str, Any] | None, indent: int, what: str) -> str:
+    def ctor(self, class_path: str, init: dict[str, Any] | None, indent: int, what: str, lead: int = 0) -> str:
         if init is None:
             raise CodegenError(f"Module '{what}' ({class_path}) has no recorded constructor call.")
-        return self.call(self.ref(class_path), self.call_parts(init, indent=indent, node_id=None), indent)
+        parts = self.call_parts(init, indent=indent, node_id=None)
+        return self.call(self.ref(class_path), parts, indent, lead=lead)
 
-    def module_ctor(self, qualname: str, indent: int) -> str:
+    def module_ctor(self, qualname: str, indent: int, lead: int = 0) -> str:
         spec = self.modules.get(qualname)
         if spec is None:
             raise CodegenError(f"Module '{qualname}' is missing from the graph's module table.")
@@ -287,7 +291,7 @@ class _Codegen:
             raise CodegenError(f"Module '{qualname}' refers to itself.")
         self._ctor_stack.append(qualname)
         try:
-            return self.ctor(spec["class_path"], spec.get("init"), indent, qualname)
+            return self.ctor(spec["class_path"], spec.get("init"), indent, qualname, lead)
         except CodegenError as exc:
             exc.node_id = exc.node_id or self.node_for_module(qualname)
             raise
@@ -300,8 +304,9 @@ class _Codegen:
     def init_lines(self) -> list[tuple[str, str | None]]:
         out: list[tuple[str, str | None]] = [("super().__init__()", None)]
         for q in [q for q in self.modules if q and "." not in q]:
-            ctor = self.module_ctor(q, 8)
-            stmt = f"self.{q} = {ctor}" if _IDENT.fullmatch(q) else f"self.add_module({q!r}, {ctor})"
+            target = f"self.{q} = " if _IDENT.fullmatch(q) else f"self.add_module({q!r}, "
+            ctor = self.module_ctor(q, 8, lead=len(target))
+            stmt = target + ctor + ("" if _IDENT.fullmatch(q) else ")")
             out.append((stmt, f"module:{q}"))
         attached = sorted(
             (q for q, spec in self.modules.items() if spec.get("attached")),
@@ -309,7 +314,8 @@ class _Codegen:
         )
         for q in attached:
             parent, _, name = q.rpartition(".")
-            out.append((f"{self.self_path(parent)}.add_module({name!r}, {self.module_ctor(q, 8)})", f"module:{q}"))
+            target = f"{self.self_path(parent)}.add_module({name!r}, "
+            out.append((target + self.module_ctor(q, 8, lead=len(target) + 1) + ")", f"module:{q}"))
         for name, t in self.modules.get("", {}).get("tensors", {}).items():
             empty = f"torch.empty({t['shape']}, dtype=torch.{t['dtype']})"
             if t["kind"] == "parameter":

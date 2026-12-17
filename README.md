@@ -4,8 +4,8 @@ A local web app for inspecting and composing PyTorch neural network architecture
 through a **Unified JSON Graph IR**. Paste an `nn.Module`, click **Visualize**, and get
 a hierarchical, shape-annotated graph.
 
-Status: Phase 1 (monorepo + API + shared IR) and Phase 2 (Code -> Graph engine) are done.
-Graph -> Code and shape validation are stubbed for Phase 3. See [plan.md](plan.md).
+Status: Phase 1 (monorepo + API + shared IR), Phase 2 (Code -> Graph) and Phase 3
+(Graph -> Code, shape validation) are done. Drag-and-drop editing is next. See [plan.md](plan.md).
 
 ```
 backend/    Python 3.11+, FastAPI, Pydantic v2, PyTorch (torch.fx)
@@ -59,14 +59,18 @@ cd frontend && npm test && npm run build
   random, integer inputs are zeros (valid embedding indices), bool inputs are `True`.
   Forward arguments with defaults that you don't provide keep their defaults.
 - **depth**: how many levels of sub-modules to expand.
+- **Generate code** (graph toolbar): turns the graph back into Python in the *Generated*
+  tab (Copy / Download). Clicking a node highlights its line in whichever tab is open.
+- **Validate shapes** (graph toolbar): recomputes every node's shape by running the
+  generated code; failing nodes are outlined in red.
 
 ## API
 
 | Endpoint | Body | Returns |
 | --- | --- | --- |
 | `POST /api/code-to-graph` | `{ code, class_name, inputs: [{shape, dtype}], init_args = "", depth = 2 }` (or the legacy `input_shape` for one float input) | `GraphIR`, or HTTP 400 `{ detail: { stage, error, traceback } }` |
-| `POST /api/graph-to-code` | `GraphIR` | Phase 3 placeholder |
-| `POST /api/validate-shapes` | `GraphIR` | `{ valid: true, errors: [] }` (Phase 3 placeholder) |
+| `POST /api/graph-to-code` | `GraphIR` | `{ code, class_name, warnings, line_map }`, or HTTP 400 `{ detail: { stage: "codegen", error, node_id } }` |
+| `POST /api/validate-shapes` | `GraphIR` | `{ valid, device, errors: [{node_id, message}], shapes: {node_id: shapes}, mismatches: [{node_id, expected, actual}] }` |
 | `GET /api/health` | - | torch / CUDA info |
 
 ## The IR
@@ -88,8 +92,10 @@ Defined in `backend/schemas/ir.py` and mirrored in `frontend/src/types/ir.ts`.
   `op` (functional op such as `add`, `flatten`, `relu`).
 - `source_ref`: the module path (`"stage1.body"`) for modules and primitives, and
   `"line:<n>"` in the snippet for ops.
-- `inputs` lists the forward arguments (`name`, `shape`, `dtype`); `model_init` is the
-  root constructor call.
+- `inputs` lists the forward arguments (`name`, `shape`, `dtype`).
+- `modules` has the constructor call of **every** module (`""` is the root, which also lists
+  its own parameters/buffers), and `source` is the traced snippet. Code generation uses
+  both.
 - In-place arithmetic (`x += y`) is recorded as the out-of-place op; `y[i] = v` is an
   `operator.setitem` node whose output is the updated `y`.
 - `trace_info` (added beyond plan.md): `{ method, device, depth, warnings }`.
@@ -116,6 +122,44 @@ an opaque leaf. Built-in layers are always leaves.
    Both tracers emit the same canonical IR. `tests/test_models.py` checks this on
    ResNet-18, a small ViT, a MobileNet block and an LSTM at depths 1-4, and on the real
    torchvision resnet18, mobilenet_v3_small, vit_b_16 and efficientnet_b0.
+
+## How code generation works
+
+`POST /api/graph-to-code` (`backend/engines/graph_to_code.py`) produces one class named
+after the model, in a "flat forward" style:
+
+```python
+class TinyResNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Sequential(nn.Conv2d(3, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU())
+        self.stage1 = ResidualBlock(32)
+        ...
+
+    def forward(self, x):
+        stem = self.stem(x)                   # [1, 32, 32, 32]
+        stage1_body = self.stage1.body(stem)  # [1, 32, 32, 32]
+        add = stem + stage1_body              # [1, 32, 32, 32]
+        ...
+```
+
+- `__init__` rebuilds each sub-module from its recorded constructor call, so the module
+  tree and the `state_dict` keys match the traced model: its weights load unchanged.
+  Modules replaced after construction (`self.net.fc = nn.Linear(512, 10)`) are re-attached.
+- `forward` has one line per graph node down to the traced **depth**, so depth controls
+  how detailed the code is. Plain `nn.Sequential` chains are folded into one call.
+- Classes and helpers defined in your snippet are copied in when the graph uses them.
+- Control flow is not regenerated: the branches taken for the example inputs are baked in
+  (a warning says so for graphs traced with forward hooks).
+
+`tests/test_graph_to_code.py` checks every test model and torchvision resnet18,
+mobilenet_v3_small, vit_b_16 and efficientnet_b0 at several depths: the generated model
+loads the original weights with `strict=True`, gives the same outputs, and traces back to
+the same graph.
+
+Shape validation (`backend/engines/validate.py`) runs an instrumented version of the
+generated code on meta tensors in the sandbox worker, so every node gets a recomputed
+shape and an exception is reported on the node that raised it.
 
 ## Known limitations
 

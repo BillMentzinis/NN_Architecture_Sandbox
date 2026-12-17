@@ -26,6 +26,8 @@ export interface VisibleGraph {
   edges: VisibleEdge[]
   /** visible node id -> chain of enclosing group ids, outermost first */
   ancestors: Map<string, string[]>
+  /** any IR node id -> the visible node that represents it (itself, or a collapsed container) */
+  owner: Map<string, string>
 }
 
 export const formatShape = (shape: number[] | null | undefined): string =>
@@ -90,7 +92,23 @@ export function computeVisible(graph: GraphIR, collapsed: ReadonlySet<string>): 
     seen.add(key)
     edges.push({ id: key, source, target, label: formatShape(e.tensor_shape) })
   }
-  return { nodes, edges, ancestors }
+  return { nodes, edges, ancestors, owner }
+}
+
+/**
+ * Attach node problems (validation / codegen errors) to the nodes that are visible:
+ * a problem inside a collapsed container is shown on the container.
+ */
+export function problemsByVisibleNode(
+  view: VisibleGraph,
+  problems: { node_id: string | null; message: string }[],
+): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const p of problems) {
+    const target = p.node_id ? view.owner.get(p.node_id) : undefined
+    if (target) out.set(target, out.has(target) ? `${out.get(target)}\n${p.message}` : p.message)
+  }
+  return out
 }
 
 // --------------------------------------------------------------------------

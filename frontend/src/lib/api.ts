@@ -1,4 +1,12 @@
-import type { CodeToGraphErrorDetail, CodeToGraphRequest, DType, GraphIR, InputSpec } from '../types/ir'
+import type {
+  CodeToGraphErrorDetail,
+  CodeToGraphRequest,
+  DType,
+  GeneratedCode,
+  GraphIR,
+  InputSpec,
+  ValidationReport,
+} from '../types/ir'
 
 export class ApiError extends Error {
   readonly detail: CodeToGraphErrorDetail | null
@@ -9,18 +17,18 @@ export class ApiError extends Error {
   }
 }
 
-export async function codeToGraph(req: CodeToGraphRequest): Promise<GraphIR> {
+async function postJson<T>(url: string, payload: unknown): Promise<T> {
   let resp: Response
   try {
-    resp = await fetch('/api/code-to-graph', {
+    resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req),
+      body: JSON.stringify(payload),
     })
   } catch {
     throw new ApiError('Backend not reachable. Is uvicorn running on port 8000?')
   }
-  if (resp.ok) return (await resp.json()) as GraphIR
+  if (resp.ok) return (await resp.json()) as T
 
   const body = await resp.json().catch(() => null)
   if (resp.status === 400 && body?.detail?.stage) {
@@ -35,6 +43,10 @@ export async function codeToGraph(req: CodeToGraphRequest): Promise<GraphIR> {
   }
   throw new ApiError(`Request failed (HTTP ${resp.status})`)
 }
+
+export const codeToGraph = (req: CodeToGraphRequest) => postJson<GraphIR>('/api/code-to-graph', req)
+export const graphToCode = (graph: GraphIR) => postJson<GeneratedCode>('/api/graph-to-code', graph)
+export const validateShapes = (graph: GraphIR) => postJson<ValidationReport>('/api/validate-shapes', graph)
 
 export const DTYPES: readonly DType[] = ['float32', 'float16', 'bfloat16', 'float64', 'int64', 'int32', 'bool']
 

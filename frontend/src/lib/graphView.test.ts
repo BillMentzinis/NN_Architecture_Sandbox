@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import ELK from 'elkjs/lib/elk.bundled.js'
 import type { GraphIR, IREdge, IRNode } from '../types/ir'
 import type { ElkNode } from 'elkjs/lib/elk-api'
-import { buildElkGraph, computeVisible, extractEdgeRoutes, initialCollapsed } from './graphView'
+import { buildElkGraph, computeVisible, extractEdgeRoutes, initialCollapsed, problemsByVisibleNode } from './graphView'
 
 const leaf = (id: string, type: IRNode['type'] = 'primitive', extra: Partial<IRNode> = {}): IRNode => ({
   id,
@@ -30,7 +30,8 @@ const edge = (id: string, source: string, target: string, targetArg: string): IR
 const residual: GraphIR = {
   model_name: 'Res',
   inputs: [{ name: 'x', shape: [1, 4], dtype: 'float32' }],
-  model_init: null,
+  source: null,
+  modules: {},
   nodes: [
     leaf('input', 'io'),
     leaf('mod:block', 'module', { children: [leaf('conv'), leaf('relu')] }),
@@ -133,5 +134,24 @@ describe('ELK layout', () => {
       expect(last.x).toBeLessThanOrEqual(t.x + t.w + 1)
       expect(r.label).toBeDefined()
     }
+  })
+})
+
+describe('problemsByVisibleNode', () => {
+  it('shows problems on the node itself, or on the collapsed container hiding it', () => {
+    const problems = [
+      { node_id: 'relu', message: 'bad relu' },
+      { node_id: 'add', message: 'bad add' },
+      { node_id: null, message: 'model-level' },
+    ]
+    const expanded = problemsByVisibleNode(computeVisible(residual, new Set()), problems)
+    expect([...expanded.entries()]).toEqual([['relu', 'bad relu'], ['add', 'bad add']])
+
+    const collapsed = problemsByVisibleNode(computeVisible(residual, new Set(['mod:block'])), [
+      ...problems,
+      { node_id: 'conv', message: 'bad conv' },
+    ])
+    expect(collapsed.get('mod:block')).toBe('bad relu\nbad conv')
+    expect(collapsed.has('relu')).toBe(false)
   })
 })

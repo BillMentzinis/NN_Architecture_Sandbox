@@ -1,13 +1,27 @@
 import { useCallback, useRef, useState } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import GraphCanvas from './components/GraphCanvas'
-import { ApiError, codeToGraph, parseInputs } from './lib/api'
+import { ApiError, codeToGraph, graphToCode, parseInputs, validateShapes } from './lib/api'
 import { formatShape } from './lib/graphView'
-import type { CodeToGraphErrorDetail, GraphIR, IRNode } from './types/ir'
+import type {
+  CodeToGraphErrorDetail,
+  GeneratedCode,
+  GraphIR,
+  IRNode,
+  NodeProblem,
+  ValidationReport,
+} from './types/ir'
 import { SAMPLE_CLASS, SAMPLE_CODE, SAMPLE_INPUTS } from './sampleCode'
 import './App.css'
 
 type MonacoEditor = Parameters<OnMount>[0]
+type Tab = 'source' | 'generated'
+type Failure = { message: string; detail: CodeToGraphErrorDetail | null }
+
+const toFailure = (err: unknown): Failure => ({
+  message: err instanceof Error ? err.message : String(err),
+  detail: err instanceof ApiError ? err.detail : null,
+})
 
 export default function App() {
   const [code, setCode] = useState(SAMPLE_CODE)
@@ -17,9 +31,14 @@ export default function App() {
   const [depth, setDepth] = useState(2)
   const [graph, setGraph] = useState<GraphIR | null>(null)
   const [graphVersion, setGraphVersion] = useState(0)
-  const [error, setError] = useState<{ message: string; detail: CodeToGraphErrorDetail | null } | null>(null)
+  const [error, setError] = useState<Failure | null>(null)
   const [loading, setLoading] = useState(false)
   const [selected, setSelected] = useState<IRNode | null>(null)
+  const [tab, setTab] = useState<Tab>('source')
+  const [generated, setGenerated] = useState<GeneratedCode | null>(null)
+  const [report, setReport] = useState<ValidationReport | null>(null)
+  const [busy, setBusy] = useState<'generate' | 'validate' | null>(null)
+  const [copied, setCopied] = useState(false)
   const [leftWidth, setLeftWidth] = useState(() => Math.round(window.innerWidth * 0.4))
   const editorRef = useRef<MonacoEditor | null>(null)
 
@@ -42,24 +61,84 @@ export default function App() {
       setGraph(result)
       setGraphVersion((v) => v + 1)
       setSelected(null)
+      setGenerated(null)
+      setReport(null)
+      setTab('source')
     } catch (err) {
-      const detail = err instanceof ApiError ? err.detail : null
-      setError({ message: err instanceof Error ? err.message : String(err), detail })
+      setError(toFailure(err))
     } finally {
       setLoading(false)
     }
   }, [code, className, inputsText, initArgs, depth])
 
-  const selectNode = useCallback((node: IRNode | null) => {
-    setSelected(node)
-    const editor = editorRef.current
-    const match = node?.source_ref?.match(/^line:(\d+)$/)
-    if (editor && match) {
-      const line = Number(match[1])
-      editor.revealLineInCenter(line)
-      editor.setSelection({ startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: 1000 })
+  const generate = useCallback(async () => {
+    if (!graph) return
+    setBusy('generate')
+    setError(null)
+    try {
+      setGenerated(await graphToCode(graph))
+      setTab('generated')
+    } catch (err) {
+      setError(toFailure(err))
+    } finally {
+      setBusy(null)
     }
-  }, [])
+  }, [graph])
+
+  const validate = useCallback(async () => {
+    if (!graph) return
+    setBusy('validate')
+    setError(null)
+    try {
+      setReport(await validateShapes(graph))
+    } catch (err) {
+      setError(toFailure(err))
+    } finally {
+      setBusy(null)
+    }
+  }, [graph])
+
+  const selectNode = useCallback(
+    (node: IRNode | null) => {
+      setSelected(node)
+      const editor = editorRef.current
+      if (!editor || !node) return
+      let lines: number[] = []
+      if (tab === 'source') {
+        const match = node.source_ref?.match(/^line:(\d+)$/)
+        if (match) lines = [Number(match[1])]
+      } else if (generated) {
+        // Statement lines of this node in the generated forward (or its constructor line).
+        const tags = new Set([node.id, `module:${node.source_ref}`])
+        lines = Object.entries(generated.line_map)
+          .filter(([, tag]) => tags.has(tag))
+          .map(([line]) => Number(line))
+      }
+      if (lines.length) {
+        const [first, last] = [Math.min(...lines), Math.max(...lines)]
+        editor.revealLineInCenter(first)
+        editor.setSelection({ startLineNumber: first, startColumn: 1, endLineNumber: last, endColumn: 1000 })
+      }
+    },
+    [tab, generated],
+  )
+
+  const copyGenerated = async () => {
+    if (!generated) return
+    await navigator.clipboard.writeText(generated.code)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+
+  const downloadGenerated = () => {
+    if (!generated) return
+    const url = URL.createObjectURL(new Blob([generated.code], { type: 'text/x-python' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${generated.class_name.toLowerCase()}.py`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
 
   const startDrag = (ev: React.PointerEvent) => {
     ev.preventDefault()
@@ -74,19 +153,55 @@ export default function App() {
   }
 
   const warnings = (graph?.trace_info?.warnings as string[] | undefined) ?? []
+  const problems: NodeProblem[] = [
+    ...(report?.errors ?? []),
+    ...(report?.mismatches ?? []).map((m) => ({
+      node_id: m.node_id,
+      message: `shape ${m.actual.map(formatShape).join(' ')} (graph says ${m.expected.map(formatShape).join(' ')})`,
+    })),
+    ...(error?.detail?.stage === 'codegen' && error.detail.node_id
+      ? [{ node_id: error.detail.node_id, message: error.detail.error }]
+      : []),
+  ]
 
   return (
     <div className="app" style={{ gridTemplateColumns: `${leftWidth}px 6px 1fr` }}>
       <section className="left-pane">
         <header className="app-header">NN Architecture Sandbox</header>
+        <div className="tabs">
+          <button className={tab === 'source' ? 'tab active' : 'tab'} onClick={() => setTab('source')}>
+            Source
+          </button>
+          <button
+            className={tab === 'generated' ? 'tab active' : 'tab'}
+            onClick={() => setTab('generated')}
+            disabled={!generated}
+            title={generated ? undefined : 'Visualize a model, then click "Generate code"'}
+          >
+            Generated
+          </button>
+          {tab === 'generated' && generated && (
+            <span className="tab-actions">
+              <button onClick={() => void copyGenerated()}>{copied ? 'Copied' : 'Copy'}</button>
+              <button onClick={downloadGenerated}>Download .py</button>
+            </span>
+          )}
+        </div>
         <div className="editor-wrap">
           <Editor
+            path={tab === 'source' ? 'source.py' : 'generated.py'}
             language="python"
             theme="vs-dark"
-            value={code}
-            onChange={(v) => setCode(v ?? '')}
+            value={tab === 'source' ? code : (generated?.code ?? '')}
+            onChange={(v) => tab === 'source' && setCode(v ?? '')}
             onMount={(editor) => (editorRef.current = editor)}
-            options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false, tabSize: 4 }}
+            options={{
+              minimap: { enabled: false },
+              fontSize: 13,
+              scrollBeyondLastLine: false,
+              tabSize: 4,
+              readOnly: tab === 'generated',
+            }}
           />
         </div>
         <form
@@ -140,11 +255,20 @@ export default function App() {
               {error.detail?.traceback && <pre>{error.detail.traceback}</pre>}
             </div>
           )}
-          {graph && !error && (
+          {graph && (
             <div className="trace-info">
               Traced with <b>{String(graph.trace_info?.method)}</b> on{' '}
               <b>{String(graph.trace_info?.device)}</b>
               {warnings.map((w) => (
+                <div key={w} className="warning">{w}</div>
+              ))}
+            </div>
+          )}
+          {report && <ValidationSummary report={report} />}
+          {generated && generated.warnings.length > 0 && (
+            <div className="trace-info">
+              Code generation:
+              {generated.warnings.map((w) => (
                 <div key={w} className="warning">{w}</div>
               ))}
             </div>
@@ -157,11 +281,49 @@ export default function App() {
 
       <section className="right-pane">
         {graph ? (
-          <GraphCanvas key={graphVersion} graph={graph} onSelect={selectNode} />
+          <GraphCanvas
+            key={graphVersion}
+            graph={graph}
+            onSelect={selectNode}
+            onGenerate={() => void generate()}
+            onValidate={() => void validate()}
+            busy={busy}
+            problems={problems}
+          />
         ) : (
           <div className="placeholder">Paste an nn.Module and click Visualize.</div>
         )}
       </section>
+    </div>
+  )
+}
+
+function ValidationSummary({ report }: { report: ValidationReport }) {
+  if (report.valid) {
+    return (
+      <div className="ok-box">
+        Shapes valid: {Object.keys(report.shapes).length} nodes recomputed on <b>{report.device}</b>.
+      </div>
+    )
+  }
+  return (
+    <div className="error-box">
+      <strong>
+        Validation found {report.errors.length} error(s) and {report.mismatches.length} shape mismatch(es).
+      </strong>
+      <ul className="problem-list">
+        {report.errors.map((e, i) => (
+          <li key={`e${i}`}>
+            <code>{e.node_id ?? 'model'}</code>: {e.message}
+          </li>
+        ))}
+        {report.mismatches.map((m) => (
+          <li key={`m${m.node_id}`}>
+            <code>{m.node_id}</code>: {m.actual.map(formatShape).join(' ')} (graph says{' '}
+            {m.expected.map(formatShape).join(' ')})
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }

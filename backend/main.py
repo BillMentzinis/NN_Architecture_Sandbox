@@ -99,7 +99,13 @@ def graph_to_code_endpoint(graph: GraphIR) -> dict[str, Any]:
         result = graph_to_code(graph)
     except CodegenError as exc:
         raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
-    return {"code": result.code, "class_name": result.class_name, "warnings": result.warnings}
+    return {
+        "code": result.code,
+        "class_name": result.class_name,
+        "warnings": result.warnings,
+        # 1-based line -> node id ("module:<q>" for __init__ lines), for editor highlighting
+        "line_map": {str(line): tag for line, tag in result.line_map.items()},
+    }
 
 
 @app.post("/api/validate-shapes")
