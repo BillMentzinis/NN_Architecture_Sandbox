@@ -6,41 +6,59 @@ Pipeline
 --------
 1. Compile + exec the snippet in an isolated namespace (filename ``<user_code>``
    so tracebacks and line references point into the snippet).
-2. Instantiate ``class_name`` and run one forward pass under module hooks and a
-   ``TorchFunctionMode`` recorder. This pass always runs: it captures the
-   input/output shapes of *every* module (needed for container nodes) and it
-   doubles as the fallback graph when ``torch.fx`` cannot trace the model.
-   Devices are tried in order ``meta -> cuda (if available) -> cpu``. The meta
-   device computes shapes without allocating memory or doing math, so it is the
-   fastest option and handles models larger than VRAM. Real devices are only
-   needed for data-dependent control flow (e.g. ``if x.sum() > 0``).
+2. Instantiate ``class_name`` (recording every sub-module's constructor call) and
+   run one forward pass under module hooks and a ``TorchFunctionMode`` recorder.
+   This pass always runs: it captures the input/output shapes of *every* module
+   (needed for container nodes) and doubles as the fallback graph when
+   ``torch.fx`` cannot trace the model. Devices are tried in order
+   ``meta -> cuda (if available) -> cpu``. The meta device computes shapes
+   without allocating memory or doing math; real devices are only needed for
+   data-dependent control flow (e.g. ``if x.sum() > 0``).
 3. Try ``torch.fx`` symbolic tracing (a ``Tracer`` subclass whose leaf rule
-   implements ``depth``) + ``ShapeProp``. If it fails (dynamic control flow,
-   unsupported constructs), use the hook-recorded graph from step 2.
+   implements ``depth``) + shape propagation. If it fails, use the hook graph.
 4. Fold the flat node list into a tree using each node's module scope.
+
+Both tracers emit the same canonical form (see ``schemas/ir.py``): one edge per
+tensor argument slot, normalized op names, and ``{"$input": path}`` slots in
+``params["call"]``. ``tests/test_models.py`` checks that they agree.
 """
 
 from __future__ import annotations
 
+import inspect
 import linecache
 import math
+import operator
 import re
 import sys
 import traceback
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import torch
 from torch import nn
-from torch.fx import GraphModule, Node, Tracer
+from torch.fx import GraphModule, Node, Proxy, Tracer
 from torch.fx.passes.shape_prop import ShapeProp, TensorMetadata
 from torch.overrides import TorchFunctionMode
 
+from engines.ir_encoding import (
+    NOT_HANDLED,
+    USER_MODULE_NAME,
+    canonical_call,
+    capture_init,
+    encode_call,
+    encode_value,
+    explicit_init,
+    normalize_op,
+    op_label,
+    plain_value,
+    py_path,
+    raw_op_name,
+)
 from schemas.ir import GraphIR, IREdge, IRNode
 
 USER_FILENAME = "<user_code>"
-USER_MODULE_NAME = "nn_sandbox_user_code"
 _LINE_RE = re.compile(r'File "<user_code>", line (\d+)')
 _CONTAINER_TYPES = (nn.Sequential, nn.ModuleList, nn.ModuleDict)
 # Above this many input elements, skip concrete (cuda/cpu) fallback devices.
@@ -48,7 +66,11 @@ MAX_CONCRETE_INPUT_NUMEL = 1 << 26
 
 
 class CodeToGraphError(Exception):
-    """User-facing failure. ``stage`` is one of syntax/load/instantiate/trace."""
+    """User-facing failure.
+
+    ``stage`` is one of syntax / load / instantiate / trace (raised here) or
+    timeout / crash / internal (raised by the sandbox worker supervisor).
+    """
 
     def __init__(self, stage: str, message: str, tb: str | None = None) -> None:
         super().__init__(message)
@@ -123,27 +145,6 @@ def _meta_shapes(tm: Any) -> list[list[int]]:
     return []
 
 
-def _jsonable(v: Any, _depth: int = 0) -> Any:
-    if _depth > 6:
-        return "..."
-    if v is None or isinstance(v, (bool, int, str)):
-        return v
-    if isinstance(v, float):
-        return v if math.isfinite(v) else str(v)
-    if isinstance(v, Node):
-        return f"%{v.name}"
-    if isinstance(v, torch.Tensor):
-        return f"<tensor {_shape(v)}>"
-    if isinstance(v, (list, tuple)):
-        return [_jsonable(i, _depth + 1) for i in v]
-    if isinstance(v, dict):
-        return {str(k): _jsonable(i, _depth + 1) for k, i in v.items()}
-    if isinstance(v, (torch.dtype, torch.device, torch.memory_format, torch.layout)):
-        return str(v)
-    text = repr(v)
-    return text if len(text) <= 80 else text[:77] + "..."
-
-
 def _is_builtin(m: nn.Module) -> bool:
     mod = type(m).__module__ or ""
     return mod.startswith("torch.nn") or mod.startswith("torch.ao.nn")
@@ -152,8 +153,10 @@ def _is_builtin(m: nn.Module) -> bool:
 _SIMPLE = (bool, int, float, str, type(None))
 
 
-def _module_params(m: nn.Module) -> dict[str, Any]:
-    params: dict[str, Any] = {"class": type(m).__name__}
+def _module_params(m: nn.Module, module_names: dict[int, str]) -> dict[str, Any]:
+    """Canonical params for module / primitive nodes (``call`` is added per call site)."""
+    init = explicit_init(m)
+    attrs: dict[str, Any] = {}
     if _is_builtin(m) and not isinstance(m, _CONTAINER_TYPES):
         for key, val in vars(m).items():
             if key.startswith("_") or key == "training":
@@ -161,35 +164,21 @@ def _module_params(m: nn.Module) -> dict[str, Any]:
             if isinstance(val, _SIMPLE) or (
                 isinstance(val, tuple) and all(isinstance(i, _SIMPLE) for i in val)
             ):
-                params[key] = _jsonable(val)
-    params["num_params"] = int(sum(p.numel() for p in m.parameters()))
-    return params
+                attrs[key] = plain_value(val)
+        if "bias" in m._parameters:  # bias is a tensor attribute; expose whether it exists
+            attrs["bias"] = m._parameters["bias"] is not None
+    return {
+        "class": type(m).__name__,
+        "class_path": py_path(type(m)),
+        "init": None if init is None else encode_call(init[0], init[1], module_names=module_names),
+        "attrs": attrs,
+        "num_params": int(sum(p.numel() for p in m.parameters())),
+    }
 
 
 def _safe_id(base: str) -> str:
     cleaned = re.sub(r"[^0-9A-Za-z_]", "_", base).strip("_")
     return cleaned or "node"
-
-
-def _func_label(func: Any) -> str:
-    name = getattr(func, "__name__", None) or type(func).__name__
-    if name == "__get__":  # property getter such as Tensor.T
-        name = getattr(getattr(func, "__self__", None), "__name__", "attr")
-    if name.startswith("__") and name.endswith("__"):
-        name = name.strip("_")
-    return name
-
-
-def _func_qualname(func: Any) -> str:
-    try:
-        resolved = torch.overrides.resolve_name(func)
-        if resolved:
-            return resolved
-    except Exception:
-        pass
-    mod = getattr(func, "__module__", None)
-    name = getattr(func, "__qualname__", None) or _func_label(func)
-    return f"{mod}.{name}" if mod else name
 
 
 def _user_line_from_stack() -> int | None:
@@ -208,6 +197,14 @@ def _user_line_from_trace(stack_trace: str | None) -> int | None:
     return int(matches[-1]) if matches else None
 
 
+def _is_tensor(a: Any) -> bool:
+    return isinstance(a, torch.Tensor)
+
+
+def _line_ref(line: int | None) -> str | None:
+    return f"line:{line}" if line is not None else None
+
+
 # --------------------------------------------------------------------------- #
 # Module hierarchy / depth rule
 # --------------------------------------------------------------------------- #
@@ -223,6 +220,7 @@ class _Hierarchy:
 
     def __init__(self, model: nn.Module, depth: int) -> None:
         self.modules: dict[str, nn.Module] = dict(model.named_modules())
+        self.names: dict[int, str] = {id(m): q for q, m in self.modules.items() if q}
         self.depth = depth
         self.leaf: set[str] = set()
         self.expanded: set[str] = set()
@@ -241,14 +239,26 @@ class _Hierarchy:
             return True
         return qualname.count(".") + 1 >= self.depth
 
-    def leaf_node_fields(self, qualname: str) -> tuple[str, str, dict[str, Any], bool]:
-        """(label, node type, params, collapsed) for a leaf module."""
+    def params(self, qualname: str) -> dict[str, Any]:
+        return _module_params(self.modules[qualname], self.names)
+
+    def leaf_kind(self, qualname: str) -> tuple[str, str, bool]:
+        """(label, node type, collapsed) for a leaf module."""
         module = self.modules[qualname]
         builtin = _is_builtin(module) and not isinstance(module, _CONTAINER_TYPES)
         node_type = "primitive" if builtin else "module"
-        has_children = any(True for _ in module.children())
-        collapsed = node_type == "module" and has_children
-        return type(module).__name__, node_type, _module_params(module), collapsed
+        collapsed = node_type == "module" and any(True for _ in module.children())
+        return type(module).__name__, node_type, collapsed
+
+
+@dataclass(frozen=True)
+class _In:
+    """One tensor argument slot of a node, fed by output ``out`` of node ``src``."""
+
+    src: str
+    out: int
+    arg: str
+    shape: list[int] | None
 
 
 @dataclass
@@ -264,8 +274,7 @@ class _RawNode:
     scope: tuple[str, ...]
     source_ref: str | None = None
     collapsed: bool = False
-    # (producer id, tensor shape carried by the edge)
-    inputs: list[tuple[str, list[int] | None]] = field(default_factory=list)
+    inputs: list[_In] = field(default_factory=list)
 
 
 class _IdAllocator:
@@ -279,6 +288,21 @@ class _IdAllocator:
         n = self._counts.get(base, 0)
         self._counts[base] = n + 1
         return base if n == 0 else f"{base}_{n}"
+
+
+def _io_node(node_id: str, in_shapes: list[list[int]], out_shapes: list[list[int]]) -> _RawNode:
+    return _RawNode(
+        id=node_id, label=node_id, type="io", params={},
+        input_shapes=in_shapes, output_shapes=out_shapes, scope=(),
+    )
+
+
+def _prepare_op(
+    func: Any, args: tuple, kwargs: dict[str, Any], is_tensor: Callable[[Any], bool]
+) -> tuple[str, tuple, dict[str, Any]]:
+    """Canonicalize against the signature first (original arg order), then normalize the name."""
+    args, kwargs = canonical_call(func, args, kwargs)
+    return normalize_op(raw_op_name(func), args, kwargs, is_tensor)
 
 
 # --------------------------------------------------------------------------- #
@@ -298,98 +322,139 @@ class _FunctionRecorder(TorchFunctionMode):
         return result
 
 
+@dataclass
+class _PendingFactory:
+    """A tensor created without traced inputs (``torch.zeros``); materialized on first use."""
+
+    label: str
+    params: dict[str, Any]
+    scope: tuple[str, ...]
+    source_ref: str | None
+    result: Any
+
+
 class _HookTracer:
     def __init__(self, model: nn.Module, hier: _Hierarchy) -> None:
         self.model = model
         self.hier = hier
         self.nodes: list[_RawNode] = []
         self.module_shapes: dict[str, tuple[list[list[int]], list[list[int]]]] = {}
-        self._producer: dict[int, str] = {}
-        self._keepalive: list[torch.Tensor] = []  # keep ids from being reused
+        self._producer: dict[int, tuple[str, int]] = {}
+        self._pending: dict[int, _PendingFactory] = {}
+        self._params: dict[int, str] = {
+            id(t): name
+            for name, t in [*model.named_parameters(), *model.named_buffers()]
+        }
+        self._keepalive: list[Any] = []  # keep ids from being reused
         self._scope: list[str] = []
         self._leaf_depth = 0
-        self._stack: list[tuple[str, str, Any, list[list[int]]]] = []
+        self._stack: list[tuple[str, str, dict[str, Any] | None, list[_In], list[list[int]]]] = []
         self._new_id = _IdAllocator()
 
     # -- dataflow bookkeeping ------------------------------------------------
-    def _inputs_of(self, obj: Any) -> list[tuple[str, list[int] | None]]:
-        seen: set[str] = set()
-        inputs = []
-        for t in _iter_tensors(obj):
-            pid = self._producer.get(id(t))
-            if pid is not None and pid not in seen:
-                seen.add(pid)
-                inputs.append((pid, _shape(t)))
-        return inputs
-
     def _register_outputs(self, obj: Any, node_id: str) -> None:
-        for t in _iter_tensors(obj):
-            self._producer[id(t)] = node_id
+        for index, t in enumerate(_iter_tensors(obj)):
+            self._producer[id(t)] = (node_id, index)
             self._keepalive.append(t)
+
+    def _source_of(self, t: torch.Tensor) -> tuple[str, int] | None:
+        key = id(t)
+        if key in self._producer:
+            return self._producer[key]
+        if key in self._pending:
+            p = self._pending.pop(key)
+            node = _RawNode(
+                id=self._new_id(p.label), label=p.label, type="op", params=p.params,
+                input_shapes=[], output_shapes=_tensor_shapes(p.result),
+                scope=p.scope, source_ref=p.source_ref,
+            )
+            self.nodes.append(node)
+            self._register_outputs(p.result, node.id)
+            return self._producer.get(key)
+        if key in self._params:  # parameter / buffer read directly in forward
+            target = self._params[key]
+            node = _RawNode(
+                id=self._new_id(target), label=target, type="op",
+                params={"op": "get_attr", "target": target},
+                input_shapes=[], output_shapes=[_shape(t)], scope=tuple(self._scope),
+                source_ref=_line_ref(_user_line_from_stack()),
+            )
+            self.nodes.append(node)
+            self._register_outputs(t, node.id)
+            return self._producer[key]
+        return None
+
+    def _encode(self, args: tuple, kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[_In]]:
+        inputs: list[_In] = []
+
+        def resolve(v: Any, path: str) -> Any:
+            if isinstance(v, torch.Tensor):
+                src = self._source_of(v)
+                if src is not None:
+                    inputs.append(_In(src[0], src[1], path, _shape(v)))
+                    return {"$input": path}
+            return NOT_HANDLED
+
+        return encode_call(args, kwargs, resolve, self.hier.names), inputs
 
     # -- module hooks --------------------------------------------------------
     def _pre_hook(self, qualname: str, module, args, kwargs):
+        call, inputs = None, []
         if self._leaf_depth > 0:
             kind = "inner"
         elif qualname in self.hier.leaf:
             kind = "leaf"
+            call, inputs = self._encode(args, kwargs)
             self._leaf_depth += 1
         elif qualname in self.hier.expanded:
             kind = "scope"
             self._scope.append(qualname)
         else:
             kind = "inner"
-        self._stack.append((qualname, kind, (args, kwargs), _tensor_shapes((args, kwargs))))
+        self._stack.append((qualname, kind, call, inputs, _tensor_shapes((args, kwargs))))
 
     def _post_hook(self, qualname: str, module, args, kwargs, output):
-        _, kind, call_inputs, in_shapes = self._stack.pop()
+        _, kind, call, inputs, in_shapes = self._stack.pop()
         self.module_shapes.setdefault(qualname, (in_shapes, _tensor_shapes(output)))
         if kind == "scope":
             self._scope.pop()
         elif kind == "leaf":
             self._leaf_depth -= 1
-            label, node_type, params, collapsed = self.hier.leaf_node_fields(qualname)
+            label, node_type, collapsed = self.hier.leaf_kind(qualname)
             node = _RawNode(
-                id=self._new_id(qualname),
-                label=label,
-                type=node_type,
-                params=params,
-                input_shapes=in_shapes,
-                output_shapes=_tensor_shapes(output),
-                scope=tuple(self._scope),
-                source_ref=qualname,
-                collapsed=collapsed,
-                inputs=self._inputs_of(call_inputs),
+                id=self._new_id(qualname), label=label, type=node_type,
+                params={**self.hier.params(qualname), "call": call},
+                input_shapes=[i.shape for i in inputs if i.shape is not None],
+                output_shapes=_tensor_shapes(output), scope=tuple(self._scope),
+                source_ref=qualname, collapsed=collapsed, inputs=inputs,
             )
             self.nodes.append(node)
             self._register_outputs(output, node.id)
 
     # -- functional ops ------------------------------------------------------
     def on_function(self, func, args, kwargs, result) -> None:
-        if self._leaf_depth > 0:
+        if self._leaf_depth > 0 or not any(True for _ in _iter_tensors(result)):
             return
-        out_shapes = _tensor_shapes(result)
-        if not out_shapes:
+        if getattr(func, "__name__", None) == "__get__":  # property such as Tensor.T
+            prop = getattr(getattr(func, "__self__", None), "__name__", "attr")
+            op, args, kwargs = "builtins.getattr", (args[0], prop), {}
+        else:
+            op, args, kwargs = _prepare_op(func, args, kwargs, _is_tensor)
+        call, inputs = self._encode(args, kwargs)
+        label = op_label(op, args)
+        params = {"op": op, "call": call}
+        line_ref = _line_ref(_user_line_from_stack())
+        if not inputs:
+            pending = _PendingFactory(label, params, tuple(self._scope), line_ref, result)
+            for t in _iter_tensors(result):
+                self._pending[id(t)] = pending
+                self._keepalive.append(t)
             return
-        inputs = self._inputs_of((args, kwargs))
-        if not inputs:  # constants / factories not fed by the input
-            return
-        line = _user_line_from_stack()
-        label = _func_label(func)
         node = _RawNode(
-            id=self._new_id(label),
-            label=label,
-            type="op",
-            params={
-                "op": _func_qualname(func),
-                "args": _jsonable(list(args)),
-                "kwargs": _jsonable(kwargs),
-            },
-            input_shapes=_tensor_shapes((args, kwargs)),
-            output_shapes=out_shapes,
-            scope=tuple(self._scope),
-            source_ref=f"line:{line}" if line is not None else None,
-            inputs=inputs,
+            id=self._new_id(label), label=label, type="op", params=params,
+            input_shapes=[i.shape for i in inputs if i.shape is not None],
+            output_shapes=_tensor_shapes(result), scope=tuple(self._scope),
+            source_ref=line_ref, inputs=inputs,
         )
         self.nodes.append(node)
         self._register_outputs(result, node.id)
@@ -401,9 +466,7 @@ class _HookTracer:
             if not qualname:
                 continue
             handles.append(
-                module.register_forward_pre_hook(
-                    partial(self._pre_hook, qualname), with_kwargs=True
-                )
+                module.register_forward_pre_hook(partial(self._pre_hook, qualname), with_kwargs=True)
             )
             handles.append(
                 module.register_forward_hook(partial(self._post_hook, qualname), with_kwargs=True)
@@ -413,29 +476,36 @@ class _HookTracer:
             self._register_outputs(x, "input")
             with _FunctionRecorder(self):
                 out = self.model(x)
-            out_node = _io_node("output", _tensor_shapes(out), [])
-            out_node.inputs = self._inputs_of(out)
-            self.nodes.append(out_node)
+            call, inputs = self._encode((out,), {})
+            node = _io_node("output", [i.shape for i in inputs if i.shape is not None], [])
+            node.params = {"call": call}
+            node.inputs = inputs
+            self.nodes.append(node)
         finally:
             for h in handles:
                 h.remove()
 
 
-def _io_node(node_id: str, in_shapes: list[list[int]], out_shapes: list[list[int]]) -> _RawNode:
-    return _RawNode(
-        id=node_id,
-        label=node_id,
-        type="io",
-        params={},
-        input_shapes=in_shapes,
-        output_shapes=out_shapes,
-        scope=(),
-    )
-
-
 # --------------------------------------------------------------------------- #
 # torch.fx tracer (preferred path)
 # --------------------------------------------------------------------------- #
+
+
+_TENSOR_PROPERTIES = frozenset(
+    k for k in dir(torch.Tensor)
+    if not k.startswith("_") and inspect.isdatadescriptor(getattr(torch.Tensor, k, None))
+)
+
+
+class _EagerPropertyProxy(Proxy):
+    """fx creates attribute nodes lazily (possibly outside the user's frame, losing the
+    source line). Materialize tensor properties such as ``x.T`` immediately."""
+
+    def __getattr__(self, k: str) -> Any:
+        attr = super().__getattr__(k)
+        if k in _TENSOR_PROPERTIES:
+            attr.node  # noqa: B018 - creating the node is the point
+        return attr
 
 
 class _HierTracer(Tracer):
@@ -444,87 +514,151 @@ class _HierTracer(Tracer):
         self.hier = hier
         self.record_stack_traces = True
 
+    def proxy(self, node: Node) -> Proxy:
+        return _EagerPropertyProxy(node, self)
+
     def is_leaf_module(self, m: nn.Module, module_qualified_name: str) -> bool:
         return module_qualified_name in self.hier.leaf
+
+
+class _ShapeAndValueProp(ShapeProp):
+    """ShapeProp that also keeps tensor-free results (``x.size(0)``, ``x.shape``).
+
+    Those values are substituted as constants, which is exactly what the hook
+    tracer sees, so both tracers agree on e.g. ``view(x, 2, -1)``.
+    """
+
+    def run_node(self, n: Node) -> Any:
+        result = super().run_node(n)
+        if not any(True for _ in _iter_tensors(result)):
+            n.meta["concrete"] = result
+        return result
+
+
+@dataclass(frozen=True)
+class _Ref:
+    """What an fx Node stands for in the IR: a tensor output, or a tuple of them."""
+
+    src: str
+    offset: int  # flat index of the first tensor in ``src``'s outputs
+    meta: Any  # TensorMetadata for a tensor; tuple/list structure otherwise
+
+    @property
+    def is_tensor(self) -> bool:
+        return isinstance(self.meta, TensorMetadata)
 
 
 def _trace_fx(model: nn.Module, hier: _Hierarchy, x: torch.Tensor) -> list[_RawNode]:
     tracer = _HierTracer(hier)
     graph = tracer.trace(model)
     gm = GraphModule(tracer.root, graph, type(model).__name__)
-    ShapeProp(gm).propagate(x)
+    _ShapeAndValueProp(gm).propagate(x)
 
     new_id = _IdAllocator()
-    kept: dict[Node, str] = {}
-    shapes: dict[Node, list[list[int]]] = {}
+    refs: dict[Node, _Ref] = {}
     raws: list[_RawNode] = []
     seen_input = False
 
-    def edges_into(n: Node) -> tuple[list[tuple[str, list[int] | None]], list[list[int]]]:
-        inputs, in_shapes = [], []
-        for p in n.all_input_nodes:
-            if p not in kept:
-                continue
-            p_shapes = shapes[p]
-            in_shapes.extend(p_shapes)
-            inputs.append((kept[p], p_shapes[0] if len(p_shapes) == 1 else None))
-        return inputs, in_shapes
+    def is_tensor_node(a: Any) -> bool:
+        return isinstance(a, Node) and a in refs and refs[a].is_tensor
+
+    def encode(args: tuple, kwargs: dict[str, Any]) -> tuple[dict[str, Any], list[_In]]:
+        inputs: list[_In] = []
+
+        def expand(ref_src: str, offset: int, meta: Any, path: str) -> tuple[Any, int]:
+            """Encode a (possibly nested) tuple-valued ref as slots; returns (encoded, used)."""
+            if isinstance(meta, TensorMetadata):
+                inputs.append(_In(ref_src, offset, path, [int(d) for d in meta.shape]))
+                return {"$input": path}, 1
+            items, used = [], 0
+            for i, sub in enumerate(meta if isinstance(meta, (list, tuple)) else []):
+                enc, n = expand(ref_src, offset + used, sub, f"{path}.{i}")
+                items.append(enc)
+                used += n
+            return ({"$tuple": items} if isinstance(meta, tuple) else items), used
+
+        def resolve(v: Any, path: str) -> Any:
+            if not isinstance(v, Node):
+                return NOT_HANDLED
+            ref = refs.get(v)
+            if ref is not None:
+                return expand(ref.src, ref.offset, ref.meta, path)[0]
+            if "concrete" in v.meta:
+                return encode_value(v.meta["concrete"], path, None, hier.names)
+            return {"$repr": f"%{v.name}"}
+
+        return encode_call(args, kwargs, resolve, hier.names), inputs
 
     for n in graph.nodes:
-        out_shapes = _meta_shapes(n.meta.get("tensor_meta"))
+        tm = n.meta.get("tensor_meta")
+        out_shapes = _meta_shapes(tm)
         if n.op == "placeholder":
-            if not seen_input:
+            if not seen_input and out_shapes:
                 seen_input = True
-                kept[n], shapes[n] = "input", out_shapes
+                refs[n] = _Ref("input", 0, tm)
                 raws.append(_io_node("input", [], out_shapes))
             continue
         if n.op == "output":
-            inputs, in_shapes = edges_into(n)
-            node = _io_node("output", in_shapes, [])
+            call, inputs = encode(n.args, {})
+            node = _io_node("output", [i.shape for i in inputs if i.shape is not None], [])
+            node.params = {"call": call}
             node.inputs = inputs
             raws.append(node)
             continue
         if not out_shapes:
-            continue  # shape/size arithmetic and other non-tensor values
+            continue  # tensor-free value; consumers inline it via meta["concrete"]
+
+        # Unpacking a tuple output (``out, (h, c) = self.lstm(x)``) is an alias, not a node.
+        if (
+            n.op == "call_function"
+            and n.target is operator.getitem
+            and isinstance(n.args[0], Node)
+            and n.args[0] in refs
+            and not refs[n.args[0]].is_tensor
+            and isinstance(n.args[1], int)
+        ):
+            parent = refs[n.args[0]]
+            items = list(parent.meta)
+            index = n.args[1] % len(items)
+            offset = parent.offset + sum(len(_meta_shapes(s)) for s in items[:index])
+            refs[n] = _Ref(parent.src, offset, items[index])
+            continue
 
         stack = n.meta.get("nn_module_stack") or {}
         scope = tuple(v[0] for v in stack.values() if v and v[0] in hier.expanded)
-        inputs, in_shapes = edges_into(n)
-        line = _user_line_from_trace(n.stack_trace)
+        line_ref = _line_ref(_user_line_from_trace(n.stack_trace))
         collapsed = False
 
         if n.op == "call_module":
-            label, node_type, params, collapsed = hier.leaf_node_fields(str(n.target))
-            source_ref: str | None = str(n.target)
-        elif n.op == "call_function":
-            label, node_type = _func_label(n.target), "op"
-            params = {"op": _func_qualname(n.target), "args": _jsonable(n.args),
-                      "kwargs": _jsonable(n.kwargs)}
-            source_ref = f"line:{line}" if line is not None else None
-        elif n.op == "call_method":
-            label, node_type = str(n.target), "op"
-            params = {"op": f"Tensor.{n.target}", "args": _jsonable(n.args),
-                      "kwargs": _jsonable(n.kwargs)}
-            source_ref = f"line:{line}" if line is not None else None
+            target = str(n.target)
+            label, node_type, collapsed = hier.leaf_kind(target)
+            call, inputs = encode(n.args, dict(n.kwargs))
+            params = {**hier.params(target), "call": call}
+            source_ref: str | None = target
+        elif n.op in ("call_function", "call_method"):
+            if n.op == "call_function":
+                op, args, kwargs = _prepare_op(n.target, n.args, dict(n.kwargs), is_tensor_node)
+            else:
+                op, args, kwargs = normalize_op(
+                    f"Tensor.{n.target}", n.args, dict(n.kwargs), is_tensor_node
+                )
+            call, inputs = encode(args, kwargs)
+            label, node_type = op_label(op, args), "op"
+            params = {"op": op, "call": call}
+            source_ref = line_ref
         else:  # get_attr: a parameter / buffer read directly in forward
-            label, node_type = str(n.target), "op"
+            label, node_type, inputs = str(n.target), "op", []
             params = {"op": "get_attr", "target": str(n.target)}
-            source_ref = f"line:{line}" if line is not None else None
+            source_ref = line_ref
 
         node_id = new_id(n.name)
-        kept[n], shapes[n] = node_id, out_shapes
+        refs[n] = _Ref(node_id, 0, tm)
         raws.append(
             _RawNode(
-                id=node_id,
-                label=label,
-                type=node_type,
-                params=params,
-                input_shapes=in_shapes,
-                output_shapes=out_shapes,
-                scope=scope,
-                source_ref=source_ref,
-                collapsed=collapsed,
-                inputs=inputs,
+                id=node_id, label=label, type=node_type, params=params,
+                input_shapes=[i.shape for i in inputs if i.shape is not None],
+                output_shapes=out_shapes, scope=scope, source_ref=source_ref,
+                collapsed=collapsed, inputs=inputs,
             )
         )
     return raws
@@ -546,19 +680,19 @@ def _build_ir(
     top: list[IRNode] = []
     containers: dict[str, IRNode] = {}
     edges: list[IREdge] = []
+    outputs_by_id = {raw.id: raw.output_shapes for raw in raws}
 
     for raw in raws:
         siblings = top
         for qualname in raw.scope:
             container = containers.get(qualname)
             if container is None:
-                module = hier.modules[qualname]
                 in_shapes, out_shapes = module_shapes.get(qualname, ([], []))
                 container = IRNode(
                     id=f"mod:{qualname}",
-                    label=type(module).__name__,
+                    label=type(hier.modules[qualname]).__name__,
                     type="module",
-                    params=_module_params(module),
+                    params=hier.params(qualname),
                     input_shapes=in_shapes,
                     output_shapes=out_shapes,
                     collapsed=False,
@@ -579,13 +713,16 @@ def _build_ir(
                 source_ref=raw.source_ref,
             )
         )
-        for src, shape in raw.inputs:
+        for slot in raw.inputs:
+            src_outputs = outputs_by_id.get(slot.src, [])
             edges.append(
                 IREdge(
-                    id=f"e{len(edges)}:{src}->{raw.id}",
-                    source=src,
+                    id=f"e{len(edges)}:{slot.src}->{raw.id}",
+                    source=slot.src,
                     target=raw.id,
-                    tensor_shape=shape,
+                    source_output=slot.out,
+                    target_arg=slot.arg,
+                    tensor_shape=src_outputs[slot.out] if slot.out < len(src_outputs) else None,
                 )
             )
 
@@ -622,7 +759,7 @@ def _load_namespace(code: str) -> dict[str, Any]:
 
 
 def _instantiate(cls: type[nn.Module], device: str) -> nn.Module:
-    with torch.device(device):
+    with torch.device(device), capture_init():
         model = cls()
     return model.to(device).eval()
 

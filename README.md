@@ -63,6 +63,13 @@ Defined in `backend/schemas/ir.py` and mirrored in `frontend/src/types/ir.ts`.
 - `nodes` is a **tree**: expanded sub-modules hold their internals in `children`.
 - `edges` is a **flat list** whose endpoints are always leaf nodes. A UI that collapses
   a container re-routes those edges to the container.
+- There is **one edge per tensor argument**. `target_arg` says which argument it feeds
+  (`"0"`, `"0.1"` for the second item of `torch.cat([a, b])`, or a keyword name), and
+  `source_output` says which output of the source it carries (`nn.LSTM` -> `out, h, c`).
+- `params` holds everything needed to regenerate code: the constructor call as written
+  (`init`), the call at this site (`call`, with `{"$input": ...}` slots matching the
+  edges), and a canonical op name such as `operator.add` or `torch.nn.functional.softmax`.
+  The full encoding is documented at the top of `backend/schemas/ir.py`.
 - `type`: `io` (input/output), `primitive` (built-in `torch.nn` layer), `module`
   (user module, either expanded with children or depth-limited with `collapsed: true`),
   `op` (functional op such as `add`, `flatten`, `relu`).
@@ -75,6 +82,9 @@ an opaque leaf. Built-in layers are always leaves.
 
 ## How tracing works
 
+0. Requests run in a separate, persistent **worker process** (`engines/sandbox.py`). If
+   tracing takes longer than `NN_SANDBOX_TIMEOUT_S` (default 30 s), or the snippet kills
+   its process, the worker is replaced and the API returns a `timeout` / `crash` error.
 1. The snippet is compiled as `<user_code>` and executed in a fresh namespace.
 2. A forward pass runs under module hooks plus a `TorchFunctionMode` recorder. This
    captures every module's input/output shapes and builds a complete fallback graph.
@@ -86,12 +96,18 @@ an opaque leaf. Built-in layers are always leaves.
 3. `torch.fx` symbolic tracing, with a custom leaf rule implementing `depth`, plus
    `ShapeProp` produces the preferred graph. If fx fails (dynamic control flow), the
    hook graph from step 2 is used and a warning is included in `trace_info`.
+   Both tracers emit the same canonical IR. `tests/test_models.py` checks this on
+   ResNet-18, a small ViT, a MobileNet block and an LSTM at depths 1-4.
 
-## Known limitations (v1)
+## Known limitations
 
-- **The backend executes submitted code.** It is a local tool: keep it bound to
-  127.0.0.1, and don't expose it. There is no execution timeout yet.
+- **The backend executes submitted code.** The worker process protects the server
+  from hangs and crashes, but it is not a security boundary: the code can still read
+  and write your files. It is a local tool, so keep it bound to 127.0.0.1.
 - The model must take a single tensor input.
+- Shapes are concrete: `x.view(x.size(0), -1)` is recorded as `view(x, 2, -1)` for the
+  given `input_shape`.
+- In-place indexed assignment (`x[i] = y`) is not captured.
 - Nodes are not draggable, because edges use ELK's precomputed routes (so skip
   connections route around blocks). Drag-and-drop editing is a later phase.
 - Monaco is loaded from the jsDelivr CDN at runtime, so the editor needs internet access.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 import torch
@@ -9,10 +10,22 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from engines.code_to_graph import CodeToGraphError, candidate_devices, code_to_graph
+from engines.code_to_graph import CodeToGraphError, candidate_devices
+from engines.sandbox import TraceWorker
 from schemas.ir import GraphIR
 
-app = FastAPI(title="NN Architecture Sandbox API", version="0.1.0")
+# User code never runs in this process: it goes to a killable worker (engines/sandbox.py).
+worker = TraceWorker()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    worker.start()  # warm up (torch import) while the server finishes starting
+    yield
+    worker.close()
+
+
+app = FastAPI(title="NN Architecture Sandbox API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -37,16 +50,21 @@ def health() -> dict[str, Any]:
         "cuda": cuda,
         "gpu": torch.cuda.get_device_name(0) if cuda else None,
         "trace_devices": candidate_devices(),
+        "trace_timeout_s": worker.timeout_s,
     }
 
 
-# Sync handler: FastAPI runs it in a worker thread, so tracing never blocks the event loop.
+# Sync handler: FastAPI runs it in a worker thread, so waiting on the sandbox never
+# blocks the event loop.
 @app.post("/api/code-to-graph", response_model=GraphIR)
 def code_to_graph_endpoint(req: CodeToGraphRequest) -> GraphIR:
     try:
-        return code_to_graph(req.code, req.class_name, req.input_shape, req.depth)
+        payload = worker.run(
+            code=req.code, class_name=req.class_name, input_shape=req.input_shape, depth=req.depth
+        )
     except CodeToGraphError as exc:
         raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
+    return GraphIR.model_validate(payload)
 
 
 @app.post("/api/graph-to-code")

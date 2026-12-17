@@ -3,17 +3,52 @@
 This module is the single source of truth for the graph exchange format. The
 TypeScript mirror lives in ``frontend/src/types/ir.ts`` and must be kept in sync.
 
-Conventions
------------
+Structure
+---------
 * ``nodes`` is a tree: top-level nodes live in ``GraphIR.nodes``; expanded
   sub-modules carry their internals in ``IRNode.children``.
 * ``edges`` is a flat list over the *whole* tree. Edge endpoints are always the
   ids of leaf nodes (``io`` / ``primitive`` / ``op`` / depth-limited ``module``),
   never of an expanded container. A UI that collapses a container re-routes the
   edges to that container itself.
+* There is one edge per tensor argument slot: ``x * x`` has two edges from the
+  same source (``target_arg`` ``"0"`` and ``"1"``).
+* ``source_output`` indexes the source's ``output_shapes`` (tensor outputs
+  flattened in order, e.g. ``nn.LSTM`` -> ``[out, h, c]``); ``tensor_shape`` is
+  always ``source.output_shapes[source_output]``.
+* ``target_arg`` is a path into the target's call arguments: the first segment
+  is a positional index or keyword name, later segments index into nested
+  lists / tuples / dicts (``"0"``, ``"0.1"`` for ``torch.cat([a, b])``,
+  ``"weight"``). For the ``output`` node the path starts at ``"0"``.
 * ``source_ref`` is the module's qualified name (e.g. ``"features.0"``) for
   ``module`` / ``primitive`` nodes, and ``"line:<n>"`` (line in the submitted
   snippet) for ``op`` nodes when it can be determined.
+
+``params`` layout
+-----------------
+* ``module`` / ``primitive``: ``{class, class_path, init, attrs, num_params, call}``.
+  ``class_path`` is ``"torch.nn.Conv2d"`` or ``"__user__.ResidualBlock"`` for
+  classes defined in the snippet. ``init`` is the constructor call as written
+  (``{"args": [...], "kwargs": {...}}``: required parameters positional,
+  defaulted ones only when non-default), or ``null`` if it was not captured.
+  ``attrs`` is display-only (resolved hyperparameters). ``call`` is the forward
+  call at this site; expanded containers have no ``call``.
+* ``op``: ``{op, call}`` where ``op`` is canonical: ``"torch.flatten"``,
+  ``"torch.nn.functional.softmax"``, ``"Tensor.view"`` (methods),
+  ``"operator.add"`` (Python operators; ``2 - x`` is ``operator.sub(2, x)``),
+  ``"builtins.getattr"`` (tensor properties such as ``x.T``).
+  Parameters / buffers read in ``forward`` are ``{op: "get_attr", target}``.
+* ``output`` io node: ``{call: {args: [<returned value>], kwargs: {}}}``.
+
+Value encoding inside ``init`` / ``call``
+-----------------------------------------
+JSON scalars, lists and string-keyed dicts are themselves. Everything else:
+``{"$input": path}`` tensor slot (filled by the edge whose ``target_arg`` is
+``path``), ``{"$tuple": [...]}``, ``{"$slice": [start, stop, step]}``,
+``{"$ellipsis": true}``, ``{"$py": "torch.float32"}`` (dotted path to a dtype,
+class or function), ``{"$device": "cpu"}``, ``{"$module": "stem.0"}`` (reference
+to a sub-module by qualified name), ``{"$float": "inf"}``, and
+``{"$repr": "..."}`` for values that cannot be reproduced (lossy).
 """
 
 from __future__ import annotations
@@ -41,6 +76,8 @@ class IREdge(BaseModel):
     id: str
     source: str
     target: str
+    source_output: int = 0
+    target_arg: str | None = None
     tensor_shape: list[int] | None = None
 
 

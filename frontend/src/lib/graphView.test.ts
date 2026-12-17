@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import ELK from 'elkjs/lib/elk.bundled.js'
-import type { GraphIR, IRNode } from '../types/ir'
+import type { GraphIR, IREdge, IRNode } from '../types/ir'
 import type { ElkNode } from 'elkjs/lib/elk-api'
 import { buildElkGraph, computeVisible, extractEdgeRoutes, initialCollapsed } from './graphView'
 
@@ -17,6 +17,15 @@ const leaf = (id: string, type: IRNode['type'] = 'primitive', extra: Partial<IRN
   ...extra,
 })
 
+const edge = (id: string, source: string, target: string, targetArg: string): IREdge => ({
+  id,
+  source,
+  target,
+  source_output: 0,
+  target_arg: targetArg,
+  tensor_shape: [1, 4],
+})
+
 // input -> block{ conv -> relu } -> add <- input (skip) -> output
 const residual: GraphIR = {
   model_name: 'Res',
@@ -28,15 +37,24 @@ const residual: GraphIR = {
     leaf('output', 'io'),
   ],
   edges: [
-    { id: 'e0', source: 'input', target: 'conv', tensor_shape: [1, 4] },
-    { id: 'e1', source: 'conv', target: 'relu', tensor_shape: [1, 4] },
-    { id: 'e2', source: 'relu', target: 'add', tensor_shape: [1, 4] },
-    { id: 'e3', source: 'input', target: 'add', tensor_shape: [1, 4] },
-    { id: 'e4', source: 'add', target: 'output', tensor_shape: [1, 4] },
+    edge('e0', 'input', 'conv', '0'),
+    edge('e1', 'conv', 'relu', '0'),
+    edge('e2', 'relu', 'add', '1'),
+    edge('e3', 'input', 'add', '0'),
+    edge('e4', 'add', 'output', '0'),
   ],
 }
 
 describe('computeVisible', () => {
+  it('draws one visible edge for several slots fed by the same source (x * x)', () => {
+    const g: GraphIR = {
+      ...residual,
+      edges: [...residual.edges, edge('e5', 'input', 'add', '2')],
+    }
+    const v = computeVisible(g, new Set())
+    expect(v.edges.filter((e) => e.source === 'input' && e.target === 'add')).toHaveLength(1)
+  })
+
   it('renders expanded containers as groups with parent links', () => {
     const v = computeVisible(residual, new Set())
     expect(v.nodes.map((n) => n.node.id)).toEqual(['input', 'mod:block', 'conv', 'relu', 'add', 'output'])
