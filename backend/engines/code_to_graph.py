@@ -46,6 +46,7 @@ from torch.overrides import TorchFunctionMode
 
 from engines.ir_encoding import (
     NOT_HANDLED,
+    TRACE_DEVICE,
     USER_MODULE_NAME,
     canonical_call,
     capture_init,
@@ -1053,12 +1054,15 @@ def code_to_graph(
                 continue
             hier = _Hierarchy(model, depth)
             hook = _HookTracer(model, hier)
+            token = TRACE_DEVICE.set(torch.device(device).type)
             try:
                 hook.run([_make_input(s, device) for s in specs], specs)
             except (Exception, SystemExit) as exc:
                 failure = ("trace", exc)
                 model = None
                 continue
+            finally:
+                TRACE_DEVICE.reset(token)
             break
 
         if model is None or hier is None or hook is None:
@@ -1070,6 +1074,7 @@ def code_to_graph(
         if device != "meta":
             warnings.append(f"Meta-device execution failed; shapes computed on '{device}'.")
 
+        token = TRACE_DEVICE.set(torch.device(device).type)
         try:
             tensors = [_make_input(s, device) for s in specs]
             raws = _trace_fx(model, hier, tensors, specs, concrete_args)
@@ -1082,6 +1087,8 @@ def code_to_graph(
                 f"torch.fx symbolic tracing failed ({type(exc).__name__}: {first_line}); "
                 "used forward-hook tracing instead."
             )
+        finally:
+            TRACE_DEVICE.reset(token)
 
     trace_info = {"method": method, "device": device, "depth": depth, "warnings": warnings}
     return _build_ir(

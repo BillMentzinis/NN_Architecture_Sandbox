@@ -7,6 +7,7 @@ encoding is documented in ``schemas/ir.py``.
 
 from __future__ import annotations
 
+import contextvars
 import enum
 import functools
 import inspect
@@ -31,6 +32,9 @@ SPAN_ATTR = "_sandbox_span"
 NOT_HANDLED = object()
 Resolver = Callable[[Any, str], Any]
 _ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+")
+# Device type used while tracing. A device of that type inside a traced call (e.g.
+# ``torch.zeros(n, device=x.device)``) means "the inputs' device", not a literal.
+TRACE_DEVICE: contextvars.ContextVar[str | None] = contextvars.ContextVar("trace_device", default=None)
 
 
 # --------------------------------------------------------------------------- #
@@ -118,6 +122,8 @@ def encode_value(
     if isinstance(v, (torch.dtype, torch.memory_format, torch.layout)):
         return {"$py": str(v)}
     if isinstance(v, torch.device):
+        if TRACE_DEVICE.get() == v.type:
+            return {"$input_device": True}
         return {"$device": str(v)}
     if isinstance(v, enum.Enum):
         return {"$py": f"{py_path(type(v))}.{v.name}"}
