@@ -45,6 +45,46 @@ def test_code_to_graph_runtime_error_is_400():
     assert 'File "<user_code>", line 4' in detail["traceback"]
 
 
+def test_inputs_with_dtypes_and_init_args():
+    code = """
+import torch.nn as nn
+
+class M(nn.Module):
+    def __init__(self, vocab, dim=8):
+        super().__init__()
+        self.emb = nn.Embedding(vocab, dim)
+
+    def forward(self, ids, mask):
+        return self.emb(ids) * mask.unsqueeze(-1)
+"""
+    resp = client.post(
+        "/api/code-to-graph",
+        json={
+            "code": code,
+            "class_name": "M",
+            "inputs": [{"shape": [2, 5], "dtype": "int64"}, {"shape": [2, 5], "dtype": "bool"}],
+            "init_args": "100, dim=16",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["inputs"] == [
+        {"name": "ids", "shape": [2, 5], "dtype": "int64"},
+        {"name": "mask", "shape": [2, 5], "dtype": "bool"},
+    ]
+    assert body["model_init"] == {"args": [100], "kwargs": {"dim": 16}}
+    assert [e["tensor_shape"] for e in body["edges"] if e["target"] == "output"] == [[2, 5, 16]]
+
+
+def test_exactly_one_input_form():
+    base = {"code": "x", "class_name": "M"}
+    both = {**base, "input_shape": [1], "inputs": [{"shape": [1]}]}
+    assert client.post("/api/code-to-graph", json=both).status_code == 422
+    assert client.post("/api/code-to-graph", json=base).status_code == 422
+    bad_dtype = {**base, "inputs": [{"shape": [1], "dtype": "complex64"}]}
+    assert client.post("/api/code-to-graph", json=bad_dtype).status_code == 422
+
+
 def test_request_validation():
     resp = client.post(
         "/api/code-to-graph",
@@ -54,7 +94,7 @@ def test_request_validation():
 
 
 def test_phase3_stubs():
-    graph = {"model_name": "M", "input_shape": [1], "nodes": [], "edges": []}
+    graph = {"model_name": "M", "inputs": [{"name": "x", "shape": [1]}], "nodes": [], "edges": []}
     assert client.post("/api/validate-shapes", json=graph).json() == {"valid": True, "errors": []}
     assert client.post("/api/graph-to-code", json=graph).json()["status"] == "not_implemented"
 
