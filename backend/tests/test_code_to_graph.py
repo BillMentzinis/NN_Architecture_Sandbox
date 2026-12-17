@@ -132,7 +132,7 @@ def test_cnn_graph_shapes_and_hierarchy():
     assert_well_formed(g)
     assert g.model_name == "SimpleCNN"
     assert [(i.name, i.shape, i.dtype) for i in g.inputs] == [("x", [2, 3, 32, 32], "float32")]
-    assert g.model_init == {"args": [], "kwargs": {}}
+    assert g.modules[""]["init"] == {"args": [], "kwargs": {}}
     inp = g.nodes[0]
     assert (inp.id, inp.label, inp.params) == ("input", "x", {"name": "x", "index": 0, "dtype": "float32"})
     assert g.trace_info["method"] == "torch.fx"

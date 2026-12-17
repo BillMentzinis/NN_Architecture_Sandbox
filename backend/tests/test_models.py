@@ -252,7 +252,7 @@ def test_torchvision_class_with_init_args():
     code = "from torchvision.models.resnet import ResNet, BasicBlock\n"
     g = code_to_graph(code, "ResNet", [1, 3, 64, 64], depth=1, init_args="BasicBlock, [2, 2, 2, 2], num_classes=10")
     assert [e.tensor_shape for e in incoming(g, "output")] == [[1, 10]]
-    assert g.model_init == {
+    assert g.modules[""]["init"] == {
         "args": [{"$py": "torchvision.models.resnet.BasicBlock"}, [2, 2, 2, 2]],
         "kwargs": {"num_classes": 10},
     }

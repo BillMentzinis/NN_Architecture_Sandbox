@@ -72,7 +72,7 @@ class M(nn.Module):
         {"name": "ids", "shape": [2, 5], "dtype": "int64"},
         {"name": "mask", "shape": [2, 5], "dtype": "bool"},
     ]
-    assert body["model_init"] == {"args": [100], "kwargs": {"dim": 16}}
+    assert body["modules"][""]["init"] == {"args": [100], "kwargs": {"dim": 16}}
     assert [e["tensor_shape"] for e in body["edges"] if e["target"] == "output"] == [[2, 5, 16]]
 
 
@@ -93,10 +93,31 @@ def test_request_validation():
     assert resp.status_code == 422
 
 
-def test_phase3_stubs():
+def test_trace_generate_and_validate():
+    traced = client.post(
+        "/api/code-to-graph",
+        json={"code": RESIDUAL_CODE, "class_name": "ResidualBlock", "input_shape": [1, 16, 8, 8]},
+    ).json()
+
+    generated = client.post("/api/graph-to-code", json=traced)
+    assert generated.status_code == 200, generated.text
+    body = generated.json()
+    assert body["class_name"] == "ResidualBlock"
+    assert "class ResidualBlock(nn.Module):" in body["code"]
+    compile(body["code"], "<generated>", "exec")
+
+    report = client.post("/api/validate-shapes", json=traced).json()
+    assert report["valid"] is True and report["errors"] == [] and report["mismatches"] == []
+    assert report["shapes"]["add"] == [[1, 16, 8, 8]]
+
+
+def test_codegen_errors_are_400_and_validation_reports_them():
     graph = {"model_name": "M", "inputs": [{"name": "x", "shape": [1]}], "nodes": [], "edges": []}
-    assert client.post("/api/validate-shapes", json=graph).json() == {"valid": True, "errors": []}
-    assert client.post("/api/graph-to-code", json=graph).json()["status"] == "not_implemented"
+    resp = client.post("/api/graph-to-code", json=graph)
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["stage"] == "codegen"
+    report = client.post("/api/validate-shapes", json=graph).json()
+    assert report["valid"] is False and "no output node" in report["errors"][0]["message"]
 
 
 def test_health_reports_devices():

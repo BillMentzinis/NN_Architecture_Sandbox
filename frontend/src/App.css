@@ -307,3 +307,70 @@ button.primary {
   padding: 4px;
   border-radius: 0;
 }
+
+/* ---------- editor tabs ---------- */
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab {
+  border-radius: 6px 6px 0 0;
+  border-bottom: none;
+  background: transparent;
+  color: var(--muted);
+}
+
+.tab.active {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.tab-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+
+.tab-actions button {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+/* ---------- toolbar / validation ---------- */
+.toolbar-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+.ok-box {
+  border: 1px solid var(--c-io);
+  background: rgba(63, 191, 127, 0.08);
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: var(--c-io);
+}
+
+.problem-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.problem-list code {
+  color: var(--danger);
+}
+
+.ir-node.ir-problem,
+.ir-group.ir-problem {
+  box-shadow: 0 0 0 2px var(--danger);
+  border-color: var(--danger);
+}

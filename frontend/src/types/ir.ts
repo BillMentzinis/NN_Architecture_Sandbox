@@ -8,7 +8,9 @@
 // - params: module/primitive {class, class_path, init, attrs, num_params, call},
 //   op {op, call}, output {call}; values in init/call use "$"-tagged objects such as
 //   {"$input": "0.1"} (slot filled by the edge whose target_arg is "0.1"), {"$tuple": [...]},
-//   {"$slice": [a, b, c]}, {"$py": "torch.float32"}, {"$module": "stem.0"}, {"$repr": "..."}.
+//   {"$slice": [a, b, c]}, {"$py": "torch.float32"}, {"$module": "stem.0"}, {"$new": ...},
+//   {"$partial": ...}, {"$object": ...}, {"$ordered": ...}, {"$input_device": true}, {"$repr": "..."};
+// - multi-output nodes carry params.outputs (result structure with {"$output": k} leaves).
 
 export type NodeType = 'primitive' | 'module' | 'op' | 'io'
 
@@ -45,11 +47,28 @@ export interface GraphInput {
   dtype: DType
 }
 
+export interface EncodedCall {
+  args: unknown[]
+  kwargs: Record<string, unknown>
+}
+
+/** Constructor call of one module (GraphIR.modules, keyed by qualified name; "" = root). */
+export interface ModuleSpec {
+  class_path: string
+  init: EncodedCall | null
+  /** Assigned after its parent was built (e.g. replacing a backbone's head). */
+  attached?: boolean
+  seq?: number
+  /** Root only: its own parameters / buffers. */
+  tensors?: Record<string, Record<string, unknown>>
+}
+
 export interface GraphIR {
   model_name: string
   inputs: GraphInput[]
-  /** Root constructor call, {args, kwargs} with "$"-encoded values. */
-  model_init: { args: unknown[]; kwargs: Record<string, unknown> } | null
+  /** The traced snippet (code generation copies classes defined in it). */
+  source: string | null
+  modules: Record<string, ModuleSpec>
   nodes: IRNode[]
   edges: IREdge[]
   /** Optional diagnostics: { method, device, depth, warnings }. */
@@ -71,9 +90,34 @@ export interface CodeToGraphRequest {
   depth: number
 }
 
-/** Body of an HTTP 400 from /api/code-to-graph (under `detail`). */
+/** Body of an HTTP 400 from the API (under `detail`). */
 export interface CodeToGraphErrorDetail {
-  stage: 'syntax' | 'load' | 'instantiate' | 'trace' | 'timeout' | 'crash' | 'internal'
+  stage: 'syntax' | 'load' | 'instantiate' | 'trace' | 'timeout' | 'crash' | 'internal' | 'codegen'
   error: string
-  traceback: string | null
+  traceback?: string | null
+  /** codegen only: the node the problem belongs to, if known. */
+  node_id?: string | null
+}
+
+/** POST /api/graph-to-code */
+export interface GeneratedCode {
+  code: string
+  class_name: string
+  warnings: string[]
+  /** 1-based line -> node id ("module:<qualname>" for __init__ lines). */
+  line_map: Record<string, string>
+}
+
+export interface NodeProblem {
+  node_id: string | null
+  message: string
+}
+
+/** POST /api/validate-shapes */
+export interface ValidationReport {
+  valid: boolean
+  device: string | null
+  errors: NodeProblem[]
+  shapes: Record<string, number[][]>
+  mismatches: { node_id: string; expected: number[][]; actual: number[][] }[]
 }

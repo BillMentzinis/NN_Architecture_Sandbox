@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 
 from engines.code_to_graph import CodeToGraphError, candidate_devices
+from engines.graph_to_code import CodegenError, graph_to_code
 from engines.sandbox import TraceWorker
 from schemas.ir import GraphIR
 
@@ -92,16 +93,29 @@ def code_to_graph_endpoint(req: CodeToGraphRequest) -> GraphIR:
 
 
 @app.post("/api/graph-to-code")
-def graph_to_code(graph: GraphIR) -> dict[str, Any]:
-    """Phase 3 placeholder."""
+def graph_to_code_endpoint(graph: GraphIR) -> dict[str, Any]:
+    """Generate Python from a graph. Pure text generation, so it runs in this process."""
+    try:
+        result = graph_to_code(graph)
+    except CodegenError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
     return {
-        "status": "not_implemented",
-        "phase": 3,
-        "code": f"# Graph -> Code for '{graph.model_name}' arrives in Phase 3.\n",
+        "code": result.code,
+        "class_name": result.class_name,
+        "warnings": result.warnings,
+        # 1-based line -> node id ("module:<q>" for __init__ lines), for editor highlighting
+        "line_map": {str(line): tag for line, tag in result.line_map.items()},
     }
 
 
 @app.post("/api/validate-shapes")
 def validate_shapes(graph: GraphIR) -> dict[str, Any]:
-    """Phase 3 placeholder."""
-    return {"valid": True, "errors": []}
+    """Recompute every node's shape by running the generated code (in the sandbox worker).
+
+    Returns ``{valid, device, errors: [{node_id, message}], shapes: {node_id: shapes},
+    mismatches: [{node_id, expected, actual}]}``.
+    """
+    try:
+        return worker.run(task="validate", graph=graph.model_dump(mode="json"))
+    except CodeToGraphError as exc:
+        raise HTTPException(status_code=400, detail=exc.to_dict()) from exc

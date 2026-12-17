@@ -1,4 +1,4 @@
-"""Run ``code_to_graph`` in a persistent, killable worker process.
+"""Run user code (``code_to_graph``, shape validation) in a persistent, killable worker process.
 
 User snippets are arbitrary Python: they can loop forever, call ``os._exit``,
 segfault, or mutate global state (``sys.modules``, ``torch.set_default_dtype``).
@@ -32,9 +32,15 @@ def _worker_main(conn: Connection) -> None:
     try:
         from engines.code_to_graph import CodeToGraphError as WorkerError
         from engines.code_to_graph import code_to_graph
+        from engines.validate import validate_graph
     except BaseException as exc:  # pragma: no cover - environment problem
         conn.send(("fatal", f"{type(exc).__name__}: {exc}"))
         return
+
+    tasks = {
+        "code_to_graph": lambda kw: code_to_graph(**kw).model_dump(mode="json"),
+        "validate": lambda kw: validate_graph(**kw),
+    }
     conn.send(("ready", None))
     while True:
         try:
@@ -44,8 +50,8 @@ def _worker_main(conn: Connection) -> None:
         if request is None:
             return
         try:
-            graph = code_to_graph(**request)
-            conn.send(("ok", graph.model_dump(mode="json")))
+            task, kwargs = request
+            conn.send(("ok", tasks[task](kwargs)))
         except WorkerError as exc:
             conn.send(("error", exc.to_dict()))
         except BaseException as exc:
@@ -162,13 +168,14 @@ class TraceWorker:
             raise CodeToGraphError("internal", f"Trace worker failed to start: {payload}")
         self._ready = True
 
-    def run(self, **request: Any) -> dict[str, Any]:
-        """Run ``code_to_graph(**request)`` in the worker; returns the GraphIR as a dict."""
+    def run(self, task: str = "code_to_graph", **request: Any) -> dict[str, Any]:
+        """Run ``task`` in the worker: ``code_to_graph`` (returns the GraphIR as a dict) or
+        ``validate`` (returns the validation report)."""
         with self._lock:
             self._ensure_ready_locked()
             assert self._conn is not None
             try:
-                self._conn.send(request)
+                self._conn.send((task, request))
                 message = self._wait_for_message(self.timeout_s)
             except (EOFError, BrokenPipeError, OSError):
                 if self._proc is not None:

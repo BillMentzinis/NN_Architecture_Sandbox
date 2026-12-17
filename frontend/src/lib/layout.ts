@@ -10,6 +10,8 @@ export interface IRNodeData extends Record<string, unknown> {
   expandable: boolean
   isGroup: boolean
   collapsed: boolean
+  /** Validation / codegen problem shown on this node. */
+  problem?: string
 }
 
 export type FlowNode = Node<IRNodeData>
