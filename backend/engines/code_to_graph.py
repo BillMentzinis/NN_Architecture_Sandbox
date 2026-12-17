@@ -719,6 +719,12 @@ def _trace_fx(
     # Defaulted forward params that were not given (``mask=None``) are specialized, so
     # ``if mask is not None`` is decided at trace time instead of tracing a phantom tensor.
     graph = tracer.trace(model, concrete_args=concrete_args or None)
+    for n in graph.nodes:
+        # ``y.add_(x); return y``: fx does not model aliasing, so later uses of ``y`` would
+        # skip the mutation. The hook tracer follows tensor identity; let it handle these.
+        target = str(n.target)
+        if n.op == "call_method" and target.endswith("_") and not target.startswith("__") and not n.users:
+            raise RuntimeError(f"in-place '{target}' result is unused; fx cannot follow the mutation")
     gm = GraphModule(tracer.root, graph, type(model).__name__)
     with contextlib.redirect_stderr(io.StringIO()):  # ShapeProp prints tracebacks before raising
         _ShapeAndValueProp(gm).propagate(*tensors)

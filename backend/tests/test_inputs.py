@@ -207,6 +207,24 @@ class Residual(nn.Module):
     assert canonical(g) == canonical(hooks)
 
 
+def test_unassigned_inplace_call_is_followed():
+    code = HEADER + """
+class Accumulate(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(8, 8)
+
+    def forward(self, x):
+        y = self.fc(x)
+        y.add_(x)
+        return y
+"""
+    g = code_to_graph(code, "Accumulate", [2, 8])
+    assert g.trace_info["method"] == "forward_hooks"  # fx would return the pre-add ``y``
+    add = op_nodes(g, "add")[0]
+    assert [e.source for e in incoming(g, "output")] == [add.id]
+
+
 # --------------------------------------------------------------------------- #
 # Determinism
 # --------------------------------------------------------------------------- #
