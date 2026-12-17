@@ -1,6 +1,11 @@
 // Unified JSON Graph IR -- TypeScript mirror of backend/schemas/ir.py.
-// Keep both files in sync. See ir.py for the conventions (edges connect leaf
-// nodes across the whole tree; source_ref is a module path or "line:<n>").
+// Keep both files in sync. ir.py documents the conventions in full:
+// - edges connect leaf nodes across the whole tree, one edge per tensor argument slot;
+// - source_ref is a module path ("stage1.body") or "line:<n>" for ops;
+// - params: module/primitive {class, class_path, init, attrs, num_params, call},
+//   op {op, call}, output {call}; values in init/call use "$"-tagged objects such as
+//   {"$input": "0.1"} (slot filled by the edge whose target_arg is "0.1"), {"$tuple": [...]},
+//   {"$slice": [a, b, c]}, {"$py": "torch.float32"}, {"$module": "stem.0"}, {"$repr": "..."}.
 
 export type NodeType = 'primitive' | 'module' | 'op' | 'io'
 
@@ -20,6 +25,11 @@ export interface IREdge {
   id: string
   source: string
   target: string
+  /** Index into the source node's output_shapes (e.g. nn.LSTM -> [out, h, c]). */
+  source_output: number
+  /** Path into the target's call args: "0", "0.1" (inside a list), or a kwarg name. */
+  target_arg: string | null
+  /** Always source.output_shapes[source_output]. */
   tensor_shape: number[] | null
 }
 
@@ -41,7 +51,7 @@ export interface CodeToGraphRequest {
 
 /** Body of an HTTP 400 from /api/code-to-graph (under `detail`). */
 export interface CodeToGraphErrorDetail {
-  stage: 'syntax' | 'load' | 'instantiate' | 'trace'
+  stage: 'syntax' | 'load' | 'instantiate' | 'trace' | 'timeout' | 'crash' | 'internal'
   error: string
   traceback: string | null
 }

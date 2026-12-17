@@ -142,8 +142,13 @@ def test_cnn_graph_shapes_and_hierarchy():
 
     conv0 = by_ref(g, "features.0")
     assert conv0.type == "primitive"
-    assert conv0.params["in_channels"] == 3 and conv0.params["out_channels"] == 16
+    assert conv0.params["class_path"] == "torch.nn.Conv2d"
+    assert conv0.params["init"] == {"args": [3, 16, 3], "kwargs": {"padding": 1}}
+    assert conv0.params["attrs"]["out_channels"] == 16 and conv0.params["attrs"]["bias"] is True
+    assert conv0.params["call"] == {"args": [{"$input": "0"}], "kwargs": {}}
     assert conv0.params["num_params"] == 3 * 16 * 9 + 16
+    # Sequential's children are referenced by qualified name.
+    assert features.params["init"]["args"][:2] == [{"$module": "features.0"}, {"$module": "features.1"}]
     assert conv0.output_shapes == [[2, 16, 32, 32]]
     assert by_ref(g, "features.2").output_shapes == [[2, 32, 16, 16]]
     assert by_ref(g, "features.4").output_shapes == [[2, 64, 8, 8]]
@@ -154,6 +159,10 @@ def test_cnn_graph_shapes_and_hierarchy():
     flat = [n for n in flatten(g.nodes) if n.type == "op"]
     assert [n.label for n in flat] == ["flatten"]
     assert flat[0].source_ref == "line:19"
+    assert flat[0].params == {
+        "op": "torch.flatten",
+        "call": {"args": [{"$input": "0"}, 1], "kwargs": {}},
+    }
 
     # Linear chain: input -> 6 layers -> pool -> flatten -> fc -> output.
     assert len(g.edges) == 10
