@@ -1,10 +1,10 @@
 import { useCallback, useRef, useState } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import GraphCanvas from './components/GraphCanvas'
-import { ApiError, codeToGraph, parseShape } from './lib/api'
+import { ApiError, codeToGraph, parseInputs } from './lib/api'
 import { formatShape } from './lib/graphView'
 import type { CodeToGraphErrorDetail, GraphIR, IRNode } from './types/ir'
-import { SAMPLE_CLASS, SAMPLE_CODE, SAMPLE_SHAPE } from './sampleCode'
+import { SAMPLE_CLASS, SAMPLE_CODE, SAMPLE_INPUTS } from './sampleCode'
 import './App.css'
 
 type MonacoEditor = Parameters<OnMount>[0]
@@ -12,7 +12,8 @@ type MonacoEditor = Parameters<OnMount>[0]
 export default function App() {
   const [code, setCode] = useState(SAMPLE_CODE)
   const [className, setClassName] = useState(SAMPLE_CLASS)
-  const [shapeText, setShapeText] = useState(SAMPLE_SHAPE)
+  const [inputsText, setInputsText] = useState(SAMPLE_INPUTS)
+  const [initArgs, setInitArgs] = useState('')
   const [depth, setDepth] = useState(2)
   const [graph, setGraph] = useState<GraphIR | null>(null)
   const [graphVersion, setGraphVersion] = useState(0)
@@ -23,15 +24,21 @@ export default function App() {
   const editorRef = useRef<MonacoEditor | null>(null)
 
   const visualize = useCallback(async () => {
-    const inputShape = parseShape(shapeText)
-    if (!inputShape) {
-      setError({ message: 'input_shape must be 1-8 positive integers, e.g. "1, 3, 32, 32"', detail: null })
+    const parsed = parseInputs(inputsText)
+    if ('error' in parsed) {
+      setError({ message: parsed.error, detail: null })
       return
     }
     setLoading(true)
     setError(null)
     try {
-      const result = await codeToGraph({ code, class_name: className.trim(), input_shape: inputShape, depth })
+      const result = await codeToGraph({
+        code,
+        class_name: className.trim(),
+        inputs: parsed.inputs,
+        init_args: initArgs.trim(),
+        depth,
+      })
       setGraph(result)
       setGraphVersion((v) => v + 1)
       setSelected(null)
@@ -41,7 +48,7 @@ export default function App() {
     } finally {
       setLoading(false)
     }
-  }, [code, className, shapeText, depth])
+  }, [code, className, inputsText, initArgs, depth])
 
   const selectNode = useCallback((node: IRNode | null) => {
     setSelected(node)
@@ -93,9 +100,23 @@ export default function App() {
             class_name
             <input value={className} onChange={(e) => setClassName(e.target.value)} spellCheck={false} />
           </label>
-          <label>
-            input_shape
-            <input value={shapeText} onChange={(e) => setShapeText(e.target.value)} spellCheck={false} />
+          <label className="wide">
+            init args
+            <input
+              value={initArgs}
+              onChange={(e) => setInitArgs(e.target.value)}
+              placeholder="e.g. num_classes=10"
+              spellCheck={false}
+            />
+          </label>
+          <label className="wide">
+            inputs (shape[:dtype], ';' between inputs)
+            <input
+              value={inputsText}
+              onChange={(e) => setInputsText(e.target.value)}
+              placeholder="1, 3, 32, 32   or   2, 16 : int64 ; 2, 16 : bool"
+              spellCheck={false}
+            />
           </label>
           <label className="narrow">
             depth
