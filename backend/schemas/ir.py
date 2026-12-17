@@ -20,6 +20,8 @@ Structure
   is a positional index or keyword name, later segments index into nested
   lists / tuples / dicts (``"0"``, ``"0.1"`` for ``torch.cat([a, b])``,
   ``"weight"``). For the ``output`` node the path starts at ``"0"``.
+* Inputs: one ``io`` node per forward argument (ids ``input``, ``input_1``, ...; label =
+  parameter name; ``params = {name, index, dtype}``), described by ``GraphIR.inputs``.
 * ``source_ref`` is the module's qualified name (e.g. ``"features.0"``) for
   ``module`` / ``primitive`` nodes, and ``"line:<n>"`` (line in the submitted
   snippet) for ``op`` nodes when it can be determined.
@@ -39,6 +41,15 @@ Structure
   ``"builtins.getattr"`` (tensor properties such as ``x.T``).
   Parameters / buffers read in ``forward`` are ``{op: "get_attr", target}``.
 * ``output`` io node: ``{call: {args: [<returned value>], kwargs: {}}}``.
+* ``GraphIR.model_init`` is the root constructor call in the same ``{args, kwargs}`` form.
+
+Mutation
+--------
+In-place arithmetic (``x += y``, ``x.add_(y)``) is recorded as its out-of-place op
+(``operator.add``): the dataflow is identical, and torch.fx cannot tell ``+=`` from ``+``.
+Indexed assignment ``y[i] = v`` is an ``operator.setitem`` op with call
+``[y, i, v]``; its single output is the mutated ``y``, and every later use of ``y`` is
+fed from that node.
 
 Value encoding inside ``init`` / ``call``
 -----------------------------------------
@@ -81,9 +92,18 @@ class IREdge(BaseModel):
     tensor_shape: list[int] | None = None
 
 
+class GraphInput(BaseModel):
+    """One forward argument of the traced model."""
+
+    name: str
+    shape: list[int]
+    dtype: str = "float32"
+
+
 class GraphIR(BaseModel):
     model_name: str
-    input_shape: list[int]
+    inputs: list[GraphInput]
+    model_init: dict[str, Any] | None = None
     nodes: list[IRNode] = Field(default_factory=list)
     edges: list[IREdge] = Field(default_factory=list)
     # Optional diagnostics (tracer used, warnings). Not part of the graph itself.

@@ -29,7 +29,8 @@ const edge = (id: string, source: string, target: string, targetArg: string): IR
 // input -> block{ conv -> relu } -> add <- input (skip) -> output
 const residual: GraphIR = {
   model_name: 'Res',
-  input_shape: [1, 4],
+  inputs: [{ name: 'x', shape: [1, 4], dtype: 'float32' }],
+  model_init: null,
   nodes: [
     leaf('input', 'io'),
     leaf('mod:block', 'module', { children: [leaf('conv'), leaf('relu')] }),

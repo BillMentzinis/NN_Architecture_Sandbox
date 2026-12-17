@@ -1,3 +1,3 @@
-from schemas.ir import GraphIR, IREdge, IRNode, NodeType
+from schemas.ir import GraphInput, GraphIR, IREdge, IRNode, NodeType
 
-__all__ = ["GraphIR", "IREdge", "IRNode", "NodeType"]
+__all__ = ["GraphInput", "GraphIR", "IREdge", "IRNode", "NodeType"]

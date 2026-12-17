@@ -1,5 +1,5 @@
 export const SAMPLE_CLASS = 'TinyResNet'
-export const SAMPLE_SHAPE = '1, 3, 32, 32'
+export const SAMPLE_INPUTS = '1, 3, 32, 32'
 export const SAMPLE_CODE = `import torch
 import torch.nn as nn
 

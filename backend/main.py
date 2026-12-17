@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from engines.code_to_graph import CodeToGraphError, candidate_devices
 from engines.sandbox import TraceWorker
@@ -34,11 +34,31 @@ app.add_middleware(
 )
 
 
+Shape = Annotated[list[Annotated[int, Field(gt=0)]], Field(min_length=1, max_length=8)]
+DType = Literal["float32", "float16", "bfloat16", "float64", "int64", "int32", "bool"]
+
+
+class InputSpecModel(BaseModel):
+    shape: Shape
+    dtype: DType = "float32"
+
+
 class CodeToGraphRequest(BaseModel):
     code: str = Field(min_length=1, max_length=200_000)
     class_name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
-    input_shape: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=8)
+    # One spec per forward argument. ``input_shape`` is the legacy one-float-input shorthand.
+    inputs: list[InputSpecModel] | None = Field(default=None, min_length=1, max_length=8)
+    input_shape: Shape | None = None
+    init_args: str = Field(default="", max_length=2_000)
     depth: int = Field(default=2, ge=1, le=32)
+
+    @model_validator(mode="after")
+    def _exactly_one_input_form(self) -> CodeToGraphRequest:
+        if (self.inputs is None) == (self.input_shape is None):
+            raise ValueError("provide exactly one of 'inputs' or 'input_shape'")
+        if self.inputs is None:
+            self.inputs = [InputSpecModel(shape=self.input_shape)]
+        return self
 
 
 @app.get("/api/health")
@@ -60,7 +80,11 @@ def health() -> dict[str, Any]:
 def code_to_graph_endpoint(req: CodeToGraphRequest) -> GraphIR:
     try:
         payload = worker.run(
-            code=req.code, class_name=req.class_name, input_shape=req.input_shape, depth=req.depth
+            code=req.code,
+            class_name=req.class_name,
+            inputs=[spec.model_dump() for spec in req.inputs or []],
+            depth=req.depth,
+            init_args=req.init_args,
         )
     except CodeToGraphError as exc:
         raise HTTPException(status_code=400, detail=exc.to_dict()) from exc

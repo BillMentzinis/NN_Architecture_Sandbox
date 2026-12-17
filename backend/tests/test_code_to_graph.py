@@ -108,7 +108,9 @@ def assert_well_formed(graph: GraphIR) -> None:
     leaf_ids = {n.id for n in all_nodes if not n.children}
     for e in graph.edges:
         assert e.source in leaf_ids and e.target in leaf_ids, e
-    assert {n.id for n in graph.nodes if n.type == "io"} == {"input", "output"}
+    io_ids = {n.id for n in graph.nodes if n.type == "io"}
+    expected_inputs = {"input"} | {f"input_{i}" for i in range(1, len(graph.inputs))}
+    assert io_ids == expected_inputs | {"output"}
     assert GraphIR.model_validate_json(graph.model_dump_json()) == graph
 
 
@@ -129,7 +131,10 @@ def test_cnn_graph_shapes_and_hierarchy():
     g = code_to_graph(CNN_CODE, "SimpleCNN", [2, 3, 32, 32], depth=2)
     assert_well_formed(g)
     assert g.model_name == "SimpleCNN"
-    assert g.input_shape == [2, 3, 32, 32]
+    assert [(i.name, i.shape, i.dtype) for i in g.inputs] == [("x", [2, 3, 32, 32], "float32")]
+    assert g.model_init == {"args": [], "kwargs": {}}
+    inp = g.nodes[0]
+    assert (inp.id, inp.label, inp.params) == ("input", "x", {"name": "x", "index": 0, "dtype": "float32"})
     assert g.trace_info["method"] == "torch.fx"
     assert g.trace_info["device"] == "meta"
 
@@ -179,7 +184,7 @@ def test_cnn_depth_one_collapses_sequential():
     assert features.collapsed and features.children == []
     assert features.output_shapes == [[1, 64, 8, 8]]
     assert [n.label for n in g.nodes] == [
-        "input", "Sequential", "AdaptiveAvgPool2d", "flatten", "Linear", "output"
+        "x", "Sequential", "AdaptiveAvgPool2d", "flatten", "Linear", "output"
     ]
 
 

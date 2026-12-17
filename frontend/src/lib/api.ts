@@ -1,4 +1,4 @@
-import type { CodeToGraphErrorDetail, CodeToGraphRequest, GraphIR } from '../types/ir'
+import type { CodeToGraphErrorDetail, CodeToGraphRequest, DType, GraphIR, InputSpec } from '../types/ir'
 
 export class ApiError extends Error {
   readonly detail: CodeToGraphErrorDetail | null
@@ -36,10 +36,27 @@ export async function codeToGraph(req: CodeToGraphRequest): Promise<GraphIR> {
   throw new ApiError(`Request failed (HTTP ${resp.status})`)
 }
 
-/** Parse "1, 3, 32, 32" (commas and/or spaces) into positive integers. */
-export function parseShape(text: string): number[] | null {
-  const parts = text.split(/[\s,]+/).filter(Boolean)
-  if (parts.length === 0 || parts.length > 8) return null
-  const dims = parts.map((p) => Number(p))
-  return dims.every((d) => Number.isInteger(d) && d > 0) ? dims : null
+export const DTYPES: readonly DType[] = ['float32', 'float16', 'bfloat16', 'float64', 'int64', 'int32', 'bool']
+
+/**
+ * Parse the inputs field: one `shape[:dtype]` per forward argument, separated by ';'.
+ * Examples: "1, 3, 32, 32" -> one float32 input; "2, 16 : int64 ; 2, 16 : bool" -> two inputs.
+ */
+export function parseInputs(text: string): { inputs: InputSpec[] } | { error: string } {
+  const parts = text.split(';').map((p) => p.trim())
+  if (parts.length > 8) return { error: 'At most 8 inputs are supported.' }
+  const inputs: InputSpec[] = []
+  for (const [i, part] of parts.entries()) {
+    const label = parts.length > 1 ? `Input ${i + 1}` : 'Input'
+    const [shapeText, dtypeText, ...rest] = part.split(':').map((p) => p.trim())
+    if (rest.length) return { error: `${label}: use "shape : dtype" (one ':').` }
+    const dims = shapeText.split(/[\s,]+/).filter(Boolean).map(Number)
+    if (dims.length === 0 || dims.length > 8 || !dims.every((d) => Number.isInteger(d) && d > 0)) {
+      return { error: `${label}: shape must be 1-8 positive integers, e.g. "1, 3, 32, 32".` }
+    }
+    const dtype = (dtypeText || 'float32') as DType
+    if (!DTYPES.includes(dtype)) return { error: `${label}: dtype must be one of ${DTYPES.join(', ')}.` }
+    inputs.push({ shape: dims, dtype })
+  }
+  return { inputs }
 }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 import sys
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
@@ -23,6 +24,7 @@ INIT_ATTR = "_sandbox_init"
 # Sentinel returned by a resolver when it does not handle a value.
 NOT_HANDLED = object()
 Resolver = Callable[[Any, str], Any]
+_ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+")
 
 
 # --------------------------------------------------------------------------- #
@@ -98,7 +100,7 @@ def encode_value(
         return {"$device": str(v)}
     if isinstance(v, type) or callable(v):
         return {"$py": py_path(v)}
-    text = repr(v)
+    text = _ADDRESS_RE.sub("", repr(v))  # default reprs embed memory addresses
     return {"$repr": text if len(text) <= 80 else text[:77] + "..."}
 
 
@@ -258,7 +260,10 @@ _METHOD_BINARY = {
     "matmul": "matmul", "lt": "lt", "le": "le", "gt": "gt", "ge": "ge", "eq": "eq", "ne": "ne",
 }
 _METHOD_UNARY = {"neg": "neg", "positive": "pos", "abs": "abs"}
-_METHOD_INPLACE = {"add_": "iadd", "sub_": "isub", "mul_": "imul", "div_": "itruediv"}
+# In-place arithmetic is recorded as its out-of-place op: fx turns ``x += y`` into
+# ``x = x + y`` (proxies have no __iadd__) while hooks see ``Tensor.add_``, and the
+# dataflow is identical. (``y[i] = v`` is different: see operator.setitem.)
+_METHOD_INPLACE = {"add_": "add", "sub_": "sub", "mul_": "mul", "div_": "truediv"}
 _COMMUTATIVE = {"operator.add", "operator.mul"}
 
 
@@ -276,6 +281,9 @@ def normalize_op(
     args = tuple(args)
     if raw.startswith("_operator."):
         raw = "operator." + raw[len("_operator.") :]
+    if raw.startswith("operator.i") and raw[len("operator.i") :].rstrip("_") in _OPERATOR_DUNDERS:
+        base = raw[len("operator.i") :].rstrip("_")
+        raw = f"operator.{_OPERATOR_FUNC.get(base, base)}"
     if raw.startswith("torch.Tensor."):
         raw = "Tensor." + raw[len("torch.Tensor.") :]
     if raw.startswith("Tensor.__") and raw.endswith("__"):
@@ -286,7 +294,7 @@ def normalize_op(
             raw = f"operator.{_OPERATOR_FUNC.get(name[1:], name[1:])}"
             args = (args[1], args[0])
         elif name[:1] == "i" and name[1:] in _OPERATOR_DUNDERS:
-            raw = f"operator.{name}"
+            raw = f"operator.{_OPERATOR_FUNC.get(name[1:], name[1:])}"
     elif raw.startswith("Tensor.") and not kwargs:
         method = raw[len("Tensor.") :]
         if method in _METHOD_BINARY and len(args) == 2:
@@ -294,7 +302,7 @@ def normalize_op(
         elif method in _METHOD_UNARY and len(args) == 1:
             raw = f"operator.{_METHOD_UNARY[method]}"
         elif method in _METHOD_INPLACE and len(args) == 2:
-            raw = f"operator.{_METHOD_INPLACE[method]}"
+            raw = f"operator.{_METHOD_INPLACE[method]}"  # out-of-place equivalent
     if raw in _COMMUTATIVE and len(args) == 2 and not is_tensor(args[0]) and is_tensor(args[1]):
         args = (args[1], args[0])  # ``2 * x`` -> ``x * 2`` (how torch dispatches it)
     return raw, args, kwargs

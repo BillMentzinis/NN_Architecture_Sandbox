@@ -25,7 +25,9 @@ tensor argument slot, normalized op names, and ``{"$input": path}`` slots in
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import io
 import linecache
 import math
 import operator
@@ -56,7 +58,7 @@ from engines.ir_encoding import (
     py_path,
     raw_op_name,
 )
-from schemas.ir import GraphIR, IREdge, IRNode
+from schemas.ir import GraphInput, GraphIR, IREdge, IRNode
 
 USER_FILENAME = "<user_code>"
 _LINE_RE = re.compile(r'File "<user_code>", line (\d+)')
@@ -297,6 +299,138 @@ def _io_node(node_id: str, in_shapes: list[list[int]], out_shapes: list[list[int
     )
 
 
+# --------------------------------------------------------------------------- #
+# Model inputs
+# --------------------------------------------------------------------------- #
+
+DTYPES: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "float64": torch.float64,
+    "int64": torch.int64,
+    "int32": torch.int32,
+    "bool": torch.bool,
+}
+
+
+@dataclass(frozen=True)
+class InputSpec:
+    """One forward argument: its shape and dtype (``name`` is filled from the signature)."""
+
+    shape: list[int]
+    dtype: str = "float32"
+    name: str = ""
+
+
+def input_node_id(index: int) -> str:
+    return "input" if index == 0 else f"input_{index}"
+
+
+def _input_node(index: int, spec: InputSpec) -> _RawNode:
+    node = _io_node(input_node_id(index), [], [list(spec.shape)])
+    node.label = spec.name
+    node.params = {"name": spec.name, "index": index, "dtype": spec.dtype}
+    return node
+
+
+def _normalize_inputs(inputs: Any) -> list[InputSpec]:
+    """Accept InputSpecs, dicts, shape lists, or one flat shape (a single float32 input)."""
+    items = list(inputs or [])
+    if items and all(isinstance(d, int) for d in items):
+        items = [items]
+    specs = []
+    for item in items:
+        if isinstance(item, InputSpec):
+            specs.append(item)
+            continue
+        if isinstance(item, dict):
+            shape, dtype = item.get("shape", []), item.get("dtype") or "float32"
+        elif hasattr(item, "shape"):  # pydantic request model
+            shape, dtype = item.shape, getattr(item, "dtype", "float32")
+        else:
+            shape, dtype = item, "float32"
+        if dtype not in DTYPES:
+            raise CodeToGraphError("load", f"Unsupported dtype {dtype!r}; use one of {list(DTYPES)}.")
+        if not shape or any(int(d) <= 0 for d in shape):
+            raise CodeToGraphError("load", f"Invalid input shape {list(shape)}: use positive sizes.")
+        specs.append(InputSpec([int(d) for d in shape], dtype))
+    if not specs:
+        raise CodeToGraphError("load", "At least one input is required.")
+    return specs
+
+
+def _bind_inputs(cls: type[nn.Module], specs: list[InputSpec]) -> tuple[list[InputSpec], dict[str, Any]]:
+    """Name each input after its forward parameter; defaults of the rest become fx concrete_args."""
+    n = len(specs)
+    try:
+        params = list(inspect.signature(cls.forward).parameters.values())[1:]  # drop self
+    except (TypeError, ValueError):
+        return [InputSpec(s.shape, s.dtype, f"input{i}") for i, s in enumerate(specs)], {}
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    has_varargs = any(p.kind is p.VAR_POSITIONAL for p in params)
+    required = [p.name for p in positional if p.default is p.empty]
+    if n > len(positional) and not has_varargs:
+        names = ", ".join(p.name for p in positional)
+        raise CodeToGraphError(
+            "load",
+            f"{cls.__name__}.forward takes {len(positional)} input(s) ({names}) but {n} were given.",
+        )
+    if n < len(required):
+        raise CodeToGraphError(
+            "load",
+            f"{cls.__name__}.forward requires {len(required)} input(s) ({', '.join(required)}) "
+            f"but {n} {'was' if n == 1 else 'were'} given. Provide one input per argument.",
+        )
+    names = [p.name for p in positional[:n]] + [f"input{i}" for i in range(len(positional), n)]
+    concrete = {p.name: p.default for p in positional[n:] if p.default is not p.empty}
+    concrete.update(
+        {p.name: p.default for p in params if p.kind is p.KEYWORD_ONLY and p.default is not p.empty}
+    )
+    named = [InputSpec(s.shape, s.dtype, name) for s, name in zip(specs, names)]
+    return named, concrete
+
+
+def _make_input(spec: InputSpec, device: str) -> torch.Tensor:
+    """float: seeded randn; int: zeros (always a valid index, e.g. for nn.Embedding); bool: ones."""
+    dtype = DTYPES[spec.dtype]
+    if dtype.is_floating_point:
+        return torch.randn(spec.shape, dtype=dtype, device=device)
+    if dtype is torch.bool:
+        return torch.ones(spec.shape, dtype=dtype, device=device)
+    return torch.zeros(spec.shape, dtype=dtype, device=device)
+
+
+# --------------------------------------------------------------------------- #
+# Constructor arguments
+# --------------------------------------------------------------------------- #
+
+_INIT_FN = "__nn_sandbox_init_args__"
+
+
+def _compile_init_args(text: str):
+    if not text.strip():
+        return None
+    try:
+        return compile(f"{_INIT_FN}({text})", "<init_args>", "eval")
+    except SyntaxError as exc:
+        raise CodeToGraphError("load", f"init_args: SyntaxError: {exc.msg}") from exc
+
+
+def _eval_init_args(compiled, namespace: dict[str, Any]) -> tuple[tuple, dict[str, Any]]:
+    """Evaluate constructor-argument text in the snippet's namespace (so ``nn.GELU`` works)."""
+    if compiled is None:
+        return (), {}
+    scope = dict(namespace)
+    scope[_INIT_FN] = lambda *args, **kwargs: (args, kwargs)
+    try:
+        return eval(compiled, scope)
+    except Exception as exc:
+        raise CodeToGraphError(
+            "load", f"init_args: {type(exc).__name__}: {exc}", _format_user_traceback(exc)
+        ) from exc
+
+
 def _prepare_op(
     func: Any, args: tuple, kwargs: dict[str, Any], is_tensor: Callable[[Any], bool]
 ) -> tuple[str, tuple, dict[str, Any]]:
@@ -432,8 +566,33 @@ class _HookTracer:
             self._register_outputs(output, node.id)
 
     # -- functional ops ------------------------------------------------------
+    def _record_setitem(self, args: tuple) -> None:
+        """``y[i] = v`` returns None; record it as a node that produces the mutated ``y``."""
+        target = args[0]
+        call, inputs = self._encode(tuple(args), {})
+        if not any(i.arg == "0" for i in inputs):
+            return  # assigning into a tensor that is not part of the traced dataflow
+        node = _RawNode(
+            id=self._new_id("setitem"), label="setitem", type="op",
+            params={"op": "operator.setitem", "call": call},
+            input_shapes=[i.shape for i in inputs if i.shape is not None],
+            output_shapes=[_shape(target)], scope=tuple(self._scope),
+            source_ref=_line_ref(_user_line_from_stack()), inputs=inputs,
+        )
+        self.nodes.append(node)
+        self._register_outputs(target, node.id)  # later reads of y see the assignment
+
     def on_function(self, func, args, kwargs, result) -> None:
-        if self._leaf_depth > 0 or not any(True for _ in _iter_tensors(result)):
+        if self._leaf_depth > 0:
+            return
+        if (
+            getattr(func, "__name__", None) == "__setitem__"
+            and len(args) == 3
+            and isinstance(args[0], torch.Tensor)
+        ):
+            self._record_setitem(args)
+            return
+        if not any(True for _ in _iter_tensors(result)):
             return
         if getattr(func, "__name__", None) == "__get__":  # property such as Tensor.T
             prop = getattr(getattr(func, "__self__", None), "__name__", "attr")
@@ -460,7 +619,7 @@ class _HookTracer:
         self._register_outputs(result, node.id)
 
     # -- driver ----------------------------------------------------------------
-    def run(self, x: torch.Tensor) -> None:
+    def run(self, tensors: list[torch.Tensor], specs: list[InputSpec]) -> None:
         handles = []
         for qualname, module in self.hier.modules.items():
             if not qualname:
@@ -472,10 +631,11 @@ class _HookTracer:
                 module.register_forward_hook(partial(self._post_hook, qualname), with_kwargs=True)
             )
         try:
-            self.nodes.append(_io_node("input", [], [_shape(x)]))
-            self._register_outputs(x, "input")
+            for index, (t, spec) in enumerate(zip(tensors, specs)):
+                self.nodes.append(_input_node(index, spec))
+                self._register_outputs(t, input_node_id(index))
             with _FunctionRecorder(self):
-                out = self.model(x)
+                out = self.model(*tensors)
             call, inputs = self._encode((out,), {})
             node = _io_node("output", [i.shape for i in inputs if i.shape is not None], [])
             node.params = {"call": call}
@@ -548,16 +708,31 @@ class _Ref:
         return isinstance(self.meta, TensorMetadata)
 
 
-def _trace_fx(model: nn.Module, hier: _Hierarchy, x: torch.Tensor) -> list[_RawNode]:
+def _trace_fx(
+    model: nn.Module,
+    hier: _Hierarchy,
+    tensors: list[torch.Tensor],
+    specs: list[InputSpec],
+    concrete_args: dict[str, Any],
+) -> list[_RawNode]:
     tracer = _HierTracer(hier)
-    graph = tracer.trace(model)
+    # Defaulted forward params that were not given (``mask=None``) are specialized, so
+    # ``if mask is not None`` is decided at trace time instead of tracing a phantom tensor.
+    graph = tracer.trace(model, concrete_args=concrete_args or None)
+    for n in graph.nodes:
+        # ``y.add_(x); return y``: fx does not model aliasing, so later uses of ``y`` would
+        # skip the mutation. The hook tracer follows tensor identity; let it handle these.
+        target = str(n.target)
+        if n.op == "call_method" and target.endswith("_") and not target.startswith("__") and not n.users:
+            raise RuntimeError(f"in-place '{target}' result is unused; fx cannot follow the mutation")
     gm = GraphModule(tracer.root, graph, type(model).__name__)
-    _ShapeAndValueProp(gm).propagate(x)
+    with contextlib.redirect_stderr(io.StringIO()):  # ShapeProp prints tracebacks before raising
+        _ShapeAndValueProp(gm).propagate(*tensors)
 
     new_id = _IdAllocator()
     refs: dict[Node, _Ref] = {}
     raws: list[_RawNode] = []
-    seen_input = False
+    next_input = 0
 
     def is_tensor_node(a: Any) -> bool:
         return isinstance(a, Node) and a in refs and refs[a].is_tensor
@@ -593,10 +768,12 @@ def _trace_fx(model: nn.Module, hier: _Hierarchy, x: torch.Tensor) -> list[_RawN
         tm = n.meta.get("tensor_meta")
         out_shapes = _meta_shapes(tm)
         if n.op == "placeholder":
-            if not seen_input and out_shapes:
-                seen_input = True
-                refs[n] = _Ref("input", 0, tm)
-                raws.append(_io_node("input", [], out_shapes))
+            # Tensor placeholders are the given inputs, in signature order; the others are
+            # specialized defaults whose values consumers inline via meta["concrete"].
+            if out_shapes and next_input < len(specs):
+                refs[n] = _Ref(input_node_id(next_input), 0, tm)
+                raws.append(_input_node(next_input, specs[next_input]))
+                next_input += 1
             continue
         if n.op == "output":
             call, inputs = encode(n.args, {})
@@ -674,7 +851,8 @@ def _build_ir(
     hier: _Hierarchy,
     module_shapes: dict[str, tuple[list[list[int]], list[list[int]]]],
     model_name: str,
-    input_shape: list[int],
+    specs: list[InputSpec],
+    model_init: dict[str, Any] | None,
     trace_info: dict[str, Any],
 ) -> GraphIR:
     top: list[IRNode] = []
@@ -728,7 +906,8 @@ def _build_ir(
 
     return GraphIR(
         model_name=model_name,
-        input_shape=list(input_shape),
+        inputs=[GraphInput(name=s.name, shape=list(s.shape), dtype=s.dtype) for s in specs],
+        model_init=model_init,
         nodes=top,
         edges=edges,
         trace_info=trace_info,
@@ -758,13 +937,30 @@ def _load_namespace(code: str) -> dict[str, Any]:
     return namespace
 
 
-def _instantiate(cls: type[nn.Module], device: str) -> nn.Module:
+def _instantiate(
+    cls: type[nn.Module], device: str, init_compiled: Any, namespace: dict[str, Any]
+) -> nn.Module:
     with torch.device(device), capture_init():
-        model = cls()
+        args, kwargs = _eval_init_args(init_compiled, namespace)
+        model = cls(*args, **kwargs)
     return model.to(device).eval()
 
 
-def code_to_graph(code: str, class_name: str, input_shape: list[int], depth: int = 2) -> GraphIR:
+def code_to_graph(
+    code: str,
+    class_name: str,
+    inputs: Any,
+    depth: int = 2,
+    init_args: str = "",
+) -> GraphIR:
+    """Trace ``class_name`` from ``code``.
+
+    ``inputs``: one spec per forward argument (``InputSpec``, ``{"shape", "dtype"}`` dict or a
+    shape list), or a single flat shape for a one-input float32 model. ``init_args``: Python
+    call-argument text for the constructor (``"num_classes=10"``), evaluated in the snippet's
+    namespace.
+    """
+    specs = _normalize_inputs(inputs)
     namespace = _load_namespace(code)
     cls = namespace.get(class_name)
     if cls is None:
@@ -776,29 +972,34 @@ def code_to_graph(code: str, class_name: str, input_shape: list[int], depth: int
         )
     if not (isinstance(cls, type) and issubclass(cls, nn.Module)):
         raise CodeToGraphError("load", f"'{class_name}' is not an nn.Module subclass")
+    specs, concrete_args = _bind_inputs(cls, specs)
+    init_compiled = _compile_init_args(init_args)
+    _eval_init_args(init_compiled, namespace)  # surface init_args errors as "load" up front
 
     devices = candidate_devices()
     warnings: list[str] = []
-    numel = math.prod(input_shape)
+    numel = sum(math.prod(s.shape) for s in specs)
     if numel > MAX_CONCRETE_INPUT_NUMEL:
         devices = ["meta"]
-        warnings.append(f"Input has {numel} elements; only the meta device was tried.")
+        warnings.append(f"Inputs have {numel} elements; only the meta device was tried.")
 
     failure: tuple[str, BaseException] | None = None
     model = hier = hook = None
     device = devices[0]
-    torch.manual_seed(0)
     with torch.no_grad():
         for device in devices:
+            torch.manual_seed(0)
             try:
-                model = _instantiate(cls, device)
+                model = _instantiate(cls, device, init_compiled, namespace)
+            except CodeToGraphError:
+                raise
             except (Exception, SystemExit) as exc:
                 failure = ("instantiate", exc)
                 continue
             hier = _Hierarchy(model, depth)
             hook = _HookTracer(model, hier)
             try:
-                hook.run(torch.randn(input_shape, device=device))
+                hook.run([_make_input(s, device) for s in specs], specs)
             except (Exception, SystemExit) as exc:
                 failure = ("trace", exc)
                 model = None
@@ -815,9 +1016,10 @@ def code_to_graph(code: str, class_name: str, input_shape: list[int], depth: int
             warnings.append(f"Meta-device execution failed; shapes computed on '{device}'.")
 
         try:
-            raws = _trace_fx(model, hier, torch.randn(input_shape, device=device))
+            tensors = [_make_input(s, device) for s in specs]
+            raws = _trace_fx(model, hier, tensors, specs, concrete_args)
             method = "torch.fx"
-        except Exception as exc:  # dynamic control flow etc.
+        except Exception as exc:  # dynamic control flow, in-place assignment, ...
             raws = hook.nodes
             method = "forward_hooks"
             first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
@@ -826,5 +1028,12 @@ def code_to_graph(code: str, class_name: str, input_shape: list[int], depth: int
                 "used forward-hook tracing instead."
             )
 
+    root_init = explicit_init(model)
+    model_init = (
+        None if root_init is None
+        else encode_call(root_init[0], root_init[1], module_names=hier.names)
+    )
     trace_info = {"method": method, "device": device, "depth": depth, "warnings": warnings}
-    return _build_ir(raws, hier, hook.module_shapes, class_name, input_shape, trace_info)
+    return _build_ir(
+        raws, hier, hook.module_shapes, class_name, specs, model_init, trace_info
+    )

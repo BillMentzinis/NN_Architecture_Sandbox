@@ -199,3 +199,60 @@ def test_micro_argument_order_and_encodings():
     out = nodes_where(g, id="output")[0]
     assert out.params["call"]["args"] == [{"$tuple": [{"$input": "0.0"}, {"$input": "0.1"}]}]
     assert {e.target_arg: e.tensor_shape for e in incoming(g, "output")} == {"0.0": [3], "0.1": [4, 3]}
+
+
+# --------------------------------------------------------------------------- #
+# Real torchvision models (skipped when torchvision is not installed)
+# --------------------------------------------------------------------------- #
+
+TORCHVISION_WRAPPER = """
+import torch.nn as nn
+from torchvision.models import {factory}
+
+
+class Wrapped(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = {factory}()
+
+    def forward(self, x):
+        return self.net(x)
+"""
+
+TORCHVISION_FACTORIES = ["resnet18", "mobilenet_v3_small", "vit_b_16", "efficientnet_b0"]
+
+
+@pytest.mark.parametrize("factory", TORCHVISION_FACTORIES)
+@pytest.mark.parametrize("depth", [2, 4])
+def test_torchvision_models_trace_identically(monkeypatch, factory, depth):
+    pytest.importorskip("torchvision")
+    code = TORCHVISION_WRAPPER.format(factory=factory)
+    fx_graph = code_to_graph(code, "Wrapped", [1, 3, 224, 224], depth=depth)
+    assert fx_graph.trace_info["method"] == "torch.fx", fx_graph.trace_info
+    assert [e.tensor_shape for e in incoming(fx_graph, "output")] == [[1, 1000]]
+    with monkeypatch.context() as m:
+        m.setattr(engine, "_trace_fx", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("forced")))
+        hook_graph = code_to_graph(code, "Wrapped", [1, 3, 224, 224], depth=depth)
+    fx_nodes, fx_edges = canonical(fx_graph)
+    hook_nodes, hook_edges = canonical(hook_graph)
+    assert fx_nodes == hook_nodes, (
+        f"only fx: {list(fx_nodes - hook_nodes)[:3]}\nonly hooks: {list(hook_nodes - fx_nodes)[:3]}"
+    )
+    assert fx_edges == hook_edges
+
+
+def test_torchvision_resnet18_parameter_count():
+    pytest.importorskip("torchvision")
+    g = code_to_graph(TORCHVISION_WRAPPER.format(factory="resnet18"), "Wrapped", [1, 3, 224, 224], depth=1)
+    assert [n.params["num_params"] for n in g.nodes if n.source_ref == "net"] == [11_689_512]
+
+
+def test_torchvision_class_with_init_args():
+    pytest.importorskip("torchvision")
+    code = "from torchvision.models.resnet import ResNet, BasicBlock\n"
+    g = code_to_graph(code, "ResNet", [1, 3, 64, 64], depth=1, init_args="BasicBlock, [2, 2, 2, 2], num_classes=10")
+    assert [e.tensor_shape for e in incoming(g, "output")] == [[1, 10]]
+    assert g.model_init == {
+        "args": [{"$py": "torchvision.models.resnet.BasicBlock"}, [2, 2, 2, 2]],
+        "kwargs": {"num_classes": 10},
+    }
