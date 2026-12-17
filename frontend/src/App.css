@@ -1,0 +1,302 @@
+.app {
+  display: grid;
+  height: 100vh;
+}
+
+/* ---------- left pane ---------- */
+.left-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--panel);
+}
+
+.app-header {
+  padding: 10px 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border-bottom: 1px solid var(--border);
+}
+
+.editor-wrap {
+  flex: 1 1 55%;
+  min-height: 200px;
+}
+
+.controls {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.controls label.narrow {
+  flex: 0 0 64px;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  padding: 6px 16px;
+}
+
+.info-pane {
+  flex: 0 1 40%;
+  overflow: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.error-box {
+  border: 1px solid var(--danger);
+  background: rgba(239, 107, 107, 0.08);
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: var(--danger);
+}
+
+.error-box pre {
+  margin: 8px 0 0;
+  color: var(--text);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trace-info {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.trace-info b {
+  color: var(--text);
+}
+
+.warning {
+  margin-top: 4px;
+  color: var(--c-op);
+}
+
+.details {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+
+.details-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.details table {
+  border-collapse: collapse;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  width: 100%;
+}
+
+.details th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: normal;
+  padding: 2px 10px 2px 0;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.details td {
+  word-break: break-word;
+}
+
+.pill {
+  font-size: 11px;
+  font-weight: normal;
+  border-radius: 10px;
+  padding: 1px 8px;
+  border: 1px solid currentColor;
+}
+
+.pill.ir-primitive { color: var(--c-primitive); }
+.pill.ir-module { color: var(--c-module); }
+.pill.ir-op { color: var(--c-op); }
+.pill.ir-io { color: var(--c-io); }
+
+.divider {
+  cursor: col-resize;
+  background: var(--border);
+}
+
+.divider:hover {
+  background: var(--accent);
+}
+
+/* ---------- right pane / canvas ---------- */
+.right-pane {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.right-pane .react-flow {
+  flex: 1;
+}
+
+.placeholder {
+  margin: auto;
+  color: var(--muted);
+}
+
+.canvas-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.canvas-title {
+  font-weight: 600;
+  margin-right: auto;
+}
+
+/* ---------- graph nodes ---------- */
+.ir-node {
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--node-color);
+  background: var(--panel-2);
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+
+.ir-node.selected,
+.ir-group.selected {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.ir-primitive { --node-color: var(--c-primitive); }
+.ir-module { --node-color: var(--c-module); }
+.ir-op { --node-color: var(--c-op); }
+.ir-io { --node-color: var(--c-io); }
+
+.ir-node.ir-op {
+  border-radius: 18px;
+}
+
+.ir-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ir-node-label {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ir-node-sub {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ir-badge {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--c-module);
+  border: 1px dashed var(--c-module);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.node-toggle {
+  margin-left: auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  line-height: 1;
+  font-weight: 700;
+  border-radius: 4px;
+}
+
+.ir-group {
+  width: 100%;
+  height: 100%;
+  border-radius: 10px;
+  border: 1px dashed var(--c-module);
+  background: rgba(167, 123, 243, 0.06);
+}
+
+.ir-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.ir-group-head .node-toggle {
+  margin-left: 0;
+}
+
+.ir-node .react-flow__handle,
+.ir-group .react-flow__handle {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.react-flow__edge-text {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10px;
+}
+
+.edge-label {
+  position: absolute;
+  pointer-events: none;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 4px;
+  border-radius: 3px;
+  color: var(--muted);
+  background: rgba(21, 23, 28, 0.85);
+  white-space: nowrap;
+}
+
+.edge-label.selected {
+  color: var(--text);
+}
+
+/* Global button padding would squeeze React Flow's control icons to zero width. */
+.react-flow__controls-button {
+  padding: 4px;
+  border-radius: 0;
+}

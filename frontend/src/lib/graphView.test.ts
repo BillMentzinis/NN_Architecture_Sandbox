@@ -1,0 +1,118 @@
+import { describe, expect, it } from 'vitest'
+import ELK from 'elkjs/lib/elk.bundled.js'
+import type { GraphIR, IRNode } from '../types/ir'
+import type { ElkNode } from 'elkjs/lib/elk-api'
+import { buildElkGraph, computeVisible, extractEdgeRoutes, initialCollapsed } from './graphView'
+
+const leaf = (id: string, type: IRNode['type'] = 'primitive', extra: Partial<IRNode> = {}): IRNode => ({
+  id,
+  label: id,
+  type,
+  params: {},
+  input_shapes: [],
+  output_shapes: [[1, 4]],
+  collapsed: false,
+  children: [],
+  source_ref: null,
+  ...extra,
+})
+
+// input -> block{ conv -> relu } -> add <- input (skip) -> output
+const residual: GraphIR = {
+  model_name: 'Res',
+  input_shape: [1, 4],
+  nodes: [
+    leaf('input', 'io'),
+    leaf('mod:block', 'module', { children: [leaf('conv'), leaf('relu')] }),
+    leaf('add', 'op'),
+    leaf('output', 'io'),
+  ],
+  edges: [
+    { id: 'e0', source: 'input', target: 'conv', tensor_shape: [1, 4] },
+    { id: 'e1', source: 'conv', target: 'relu', tensor_shape: [1, 4] },
+    { id: 'e2', source: 'relu', target: 'add', tensor_shape: [1, 4] },
+    { id: 'e3', source: 'input', target: 'add', tensor_shape: [1, 4] },
+    { id: 'e4', source: 'add', target: 'output', tensor_shape: [1, 4] },
+  ],
+}
+
+describe('computeVisible', () => {
+  it('renders expanded containers as groups with parent links', () => {
+    const v = computeVisible(residual, new Set())
+    expect(v.nodes.map((n) => n.node.id)).toEqual(['input', 'mod:block', 'conv', 'relu', 'add', 'output'])
+    expect(v.nodes.find((n) => n.node.id === 'mod:block')!.isGroup).toBe(true)
+    expect(v.nodes.find((n) => n.node.id === 'conv')!.parentId).toBe('mod:block')
+    expect(v.edges).toHaveLength(5)
+    expect(v.edges[0].label).toBe('[1, 4]')
+  })
+
+  it('re-routes edges to a collapsed container and drops internal edges', () => {
+    const v = computeVisible(residual, new Set(['mod:block']))
+    expect(v.nodes.map((n) => n.node.id)).toEqual(['input', 'mod:block', 'add', 'output'])
+    expect(v.nodes[1].isGroup).toBe(false)
+    expect(v.edges.map((e) => e.id).sort()).toEqual(
+      ['add->output', 'input->add', 'input->mod:block', 'mod:block->add'].sort(),
+    )
+  })
+
+  it('honours collapsed flags from the IR', () => {
+    const g: GraphIR = { ...residual, nodes: residual.nodes.map((n) => (n.children.length ? { ...n, collapsed: true } : n)) }
+    expect([...initialCollapsed(g)]).toEqual(['mod:block'])
+  })
+})
+
+describe('ELK layout', () => {
+  it('lays out a nested graph top-to-bottom', async () => {
+    const view = computeVisible(residual, new Set())
+    const root = buildElkGraph(view)
+    // Edges inside the block live on the block; cross-boundary edges on the root.
+    const block = root.children!.find((c) => c.id === 'mod:block')!
+    expect(block.edges!.map((e) => e.id)).toEqual(['conv->relu'])
+    expect(root.edges).toHaveLength(4)
+
+    const out = await new ELK().layout(root)
+    const pos = new Map(out.children!.map((c) => [c.id, c]))
+    expect(pos.get('input')!.y!).toBeLessThan(pos.get('mod:block')!.y!)
+    expect(pos.get('mod:block')!.y!).toBeLessThan(pos.get('add')!.y!)
+    expect(pos.get('add')!.y!).toBeLessThan(pos.get('output')!.y!)
+    const inner = new Map(out.children!.find((c) => c.id === 'mod:block')!.children!.map((c) => [c.id, c]))
+    expect(inner.get('conv')!.y!).toBeLessThan(inner.get('relu')!.y!)
+  })
+
+  it('produces absolute edge routes that start/end on node borders', async () => {
+    const view = computeVisible(residual, new Set())
+    const out = await new ELK().layout(buildElkGraph(view))
+
+    // Absolute boxes for every node.
+    const abs = new Map<string, { x: number; y: number; w: number; h: number }>()
+    const walk = (n: ElkNode, ox: number, oy: number) => {
+      for (const c of n.children ?? []) {
+        const x = ox + c.x!
+        const y = oy + c.y!
+        abs.set(c.id, { x, y, w: c.width!, h: c.height! })
+        walk(c, x, y)
+      }
+    }
+    walk(out, 0, 0)
+
+    const routes = extractEdgeRoutes(out)
+    const near = (a: number, b: number) => Math.abs(a - b) < 1.5
+    // conv->relu lives inside the group (group-relative coords); input->add is the skip edge on the root.
+    for (const id of ['conv->relu', 'input->add', 'relu->add', 'input->conv']) {
+      const [src, tgt] = id.split('->')
+      const r = routes.get(id)!
+      expect(r.points.length).toBeGreaterThanOrEqual(2)
+      const first = r.points[0]
+      const last = r.points[r.points.length - 1]
+      const s = abs.get(src)!
+      const t = abs.get(tgt)!
+      expect(near(first.y, s.y + s.h)).toBe(true) // leaves the bottom of the source
+      expect(first.x).toBeGreaterThanOrEqual(s.x - 1)
+      expect(first.x).toBeLessThanOrEqual(s.x + s.w + 1)
+      expect(near(last.y, t.y)).toBe(true) // enters the top of the target
+      expect(last.x).toBeGreaterThanOrEqual(t.x - 1)
+      expect(last.x).toBeLessThanOrEqual(t.x + t.w + 1)
+      expect(r.label).toBeDefined()
+    }
+  })
+})
